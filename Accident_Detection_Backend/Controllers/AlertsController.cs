@@ -29,17 +29,19 @@ namespace Accident_Detection_Backend.Controllers
 
             try
             {
-                // Find all users who have this person as their guardian
+                var cleanId = guardianId.Trim().ToLower();
+
+                // Find all users who have registered this person as their emergency guardian
                 var familyLinks = await _context.FamilyMembers
-                    .Where(f => f.Guardian_Id == guardianId.Trim())
+                    .Where(f => f.Guardian_Id.ToLower() == cleanId && f.Uid.ToLower() != cleanId)
                     .ToListAsync();
 
                 if (!familyLinks.Any())
                     return Ok(new List<object>());
 
-                var userUids = familyLinks.Select(f => f.Uid).Distinct().ToList();
+                var userUids = familyLinks.Select(f => f.Uid.ToLower()).Distinct().ToList();
 
-                // Fetch unread alerts for accidents on cars belonging to these users
+                // Fetch unread alerts for accidents on cars belonging to these family members
                 var alerts = await _context.Alerts
                     .Include(a => a.Accident)
                         .ThenInclude(acc => acc!.Car)
@@ -47,7 +49,7 @@ namespace Accident_Detection_Backend.Controllers
                     .Where(a => a.Status == false &&
                                 a.Accident != null &&
                                 a.Accident.Car != null &&
-                                userUids.Contains(a.Accident.Car.Uid))
+                                userUids.Contains(a.Accident.Car.Uid.ToLower()))
                     .OrderByDescending(a => a.Time)
                     .ToListAsync();
 
@@ -55,6 +57,9 @@ namespace Accident_Detection_Backend.Controllers
                 {
                     var driverUid = a.Accident?.Car?.Uid ?? "";
                     var link = familyLinks.FirstOrDefault(f => f.Uid.Equals(driverUid, StringComparison.OrdinalIgnoreCase));
+
+                    var effectiveLoc = a.Accident?.CurrentLocation ?? a.Accident?.Location ?? "Unknown";
+                    var origLoc = a.Accident?.OriginalLocation ?? a.Accident?.Location ?? "Unknown";
 
                     return new
                     {
@@ -68,7 +73,10 @@ namespace Accident_Detection_Backend.Controllers
                         relationship = link?.Relationship ?? "Family Member",
                         carMake = a.Accident?.Car?.Make ?? "Vehicle",
                         plateNumber = a.Accident?.Car?.Registration_No ?? "-",
-                        location = a.Accident?.Location ?? "Unknown",
+                        location = effectiveLoc,
+                        originalLocation = origLoc,
+                        isManualLocation = a.Accident?.IsManualLocation ?? false,
+                        manualLocationSetBy = a.Accident?.ManualLocationSetBy,
                         impactSide = a.Accident?.Impact_Side ?? "-",
                         impactForce = a.Accident?.ImpactForce ?? 0,
                         cabinDamage = a.Accident?.CabinForce ?? 0,
@@ -105,7 +113,7 @@ namespace Accident_Detection_Backend.Controllers
                     .Include(a => a.Accident)
                         .ThenInclude(acc => acc!.Car)
                             .ThenInclude(c => c!.User)
-                    .Where(a => a.Status == false && a.Accident != null)
+                    .Where(a => a.IsRescueAcknowledged == false && a.Accident != null)
                     .OrderByDescending(a => a.Time)
                     .ToListAsync();
 
@@ -113,7 +121,11 @@ namespace Accident_Detection_Backend.Controllers
 
                 foreach (var alert in unreadAlerts)
                 {
-                    var accLoc = ParseCoordinates(alert.Accident?.Location);
+                    var effectiveLoc = alert.Accident?.CurrentLocation ?? alert.Accident?.Location;
+                    var origLoc = alert.Accident?.OriginalLocation ?? alert.Accident?.Location ?? "Unknown";
+                    var isManual = alert.Accident?.IsManualLocation ?? false;
+                    var setBy = alert.Accident?.ManualLocationSetBy;
+                    var accLoc = ParseCoordinates(effectiveLoc);
 
                     // If coordinates are parseable, determine nearest rescue
                     if (accLoc.HasValue)
@@ -149,13 +161,17 @@ namespace Accident_Detection_Backend.Controllers
                                 accidentId = alert.Accident_Id,
                                 time = alert.Time.ToString("yyyy-MM-dd HH:mm:ss"),
                                 status = alert.Status,
+                                isRescueAcknowledged = alert.IsRescueAcknowledged,
                                 driverUid = alert.Accident?.Car?.Uid ?? "",
                                 driverName = alert.Accident?.Car?.User?.Name ?? "Driver",
                                 driverContact = alert.Accident?.Car?.User?.Contact_No ?? "",
                                 relationship = "Rescue Dispatch",
                                 carMake = alert.Accident?.Car?.Make ?? "Vehicle",
                                 plateNumber = alert.Accident?.Car?.Registration_No ?? "-",
-                                location = alert.Accident?.Location ?? "Unknown",
+                                location = effectiveLoc ?? "Unknown",
+                                originalLocation = origLoc,
+                                isManualLocation = isManual,
+                                manualLocationSetBy = setBy,
                                 impactSide = alert.Accident?.Impact_Side ?? "-",
                                 impactForce = alert.Accident?.ImpactForce ?? 0,
                                 cabinDamage = alert.Accident?.CabinForce ?? 0,
@@ -173,13 +189,17 @@ namespace Accident_Detection_Backend.Controllers
                             accidentId = alert.Accident_Id,
                             time = alert.Time.ToString("yyyy-MM-dd HH:mm:ss"),
                             status = alert.Status,
+                            isRescueAcknowledged = alert.IsRescueAcknowledged,
                             driverUid = alert.Accident?.Car?.Uid ?? "",
                             driverName = alert.Accident?.Car?.User?.Name ?? "Driver",
                             driverContact = alert.Accident?.Car?.User?.Contact_No ?? "",
                             relationship = "Rescue Dispatch",
                             carMake = alert.Accident?.Car?.Make ?? "Vehicle",
                             plateNumber = alert.Accident?.Car?.Registration_No ?? "-",
-                            location = alert.Accident?.Location ?? "Unknown",
+                            location = effectiveLoc ?? "Unknown",
+                            originalLocation = origLoc,
+                            isManualLocation = isManual,
+                            manualLocationSetBy = setBy,
                             impactSide = alert.Accident?.Impact_Side ?? "-",
                             impactForce = alert.Accident?.ImpactForce ?? 0,
                             cabinDamage = alert.Accident?.CabinForce ?? 0,
@@ -198,9 +218,9 @@ namespace Accident_Detection_Backend.Controllers
         }
 
         // ================= MARK ALERT AS SEEN =================
-        // POST: api/Alerts/MarkAsSeen?alertId=1
+        // POST: api/Alerts/MarkAsSeen?alertId=1&isRescue=false
         [HttpPost("MarkAsSeen")]
-        public async Task<IActionResult> MarkAsSeen([FromQuery] int alertId)
+        public async Task<IActionResult> MarkAsSeen([FromQuery] int alertId, [FromQuery] bool isRescue = false)
         {
             if (alertId <= 0)
                 return BadRequest(new { message = "Valid Alert ID is required." });
@@ -211,20 +231,35 @@ namespace Accident_Detection_Backend.Controllers
                 if (alert == null)
                     return NotFound(new { message = "Alert not found." });
 
-                alert.Status = true;
+                if (isRescue)
+                {
+                    alert.IsRescueAcknowledged = true;
+                }
+                else
+                {
+                    alert.Status = true;
+                }
                 await _context.SaveChangesAsync();
 
                 return Ok(new
                 {
-                    message = "Alert marked as seen.",
+                    message = isRescue ? "Rescue alert acknowledged." : "Alert marked as seen.",
                     alertId = alert.Alert_Id,
-                    status = alert.Status
+                    status = alert.Status,
+                    isRescueAcknowledged = alert.IsRescueAcknowledged
                 });
             }
             catch (Exception ex)
             {
                 return StatusCode(500, new { message = ex.Message });
             }
+        }
+
+        // POST: api/Alerts/MarkRescueAsSeen?alertId=1
+        [HttpPost("MarkRescueAsSeen")]
+        public async Task<IActionResult> MarkRescueAsSeen([FromQuery] int alertId)
+        {
+            return await MarkAsSeen(alertId, isRescue: true);
         }
 
         // ================= GEOLOCATION HELPERS =================

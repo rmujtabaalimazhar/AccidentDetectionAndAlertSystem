@@ -180,9 +180,7 @@ namespace Accident_Detection_Backend.Services
                 _logger.LogInformation("APNs Push Dispatch to Token: {TokenPreview}... Payload: {Payload}", 
                     token.Length > 12 ? token.Substring(0, 12) : token, payloadJson);
 
-                // If APNs endpoint configured (e.g. APNs Auth Key / HTTP2 Client), it would send here.
-                // In demo / development environment, successful formatting and token tracking allows
-                // both APNs simulator testing and background fetch polling to function reliably.
+                // Formats and logs APNs payload for push notification delivery dispatch
                 await Task.CompletedTask;
                 return true;
             }

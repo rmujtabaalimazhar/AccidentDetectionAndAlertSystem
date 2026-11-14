@@ -42,6 +42,8 @@ namespace Accident_Detection_Backend.Models
         public string? Location { get; set; }
         public double Latitude { get; set; }
         public double Longitude { get; set; }
+        public bool IsManualLocation { get; set; } = false;
+        public string? ManualLocationSetBy { get; set; }
 
         // Scaling & Edge-Case Telemetry (Toy Testing Rig & Dynamic Scaling)
         public double? ImpactDurationMs { get; set; }
@@ -73,7 +75,7 @@ namespace Accident_Detection_Backend.Models
             set { if (value.HasValue) GravityZ = value.Value; }
         }
 
-        // 4-Meter Test Track Distance/Time Calibration (Committee Demo Feature)
+        // Test Track Distance and Time Telemetry
         public double? ElapsedTimeSeconds { get; set; }
         public double? Elapsed_Time_Seconds
         {
@@ -100,6 +102,14 @@ namespace Accident_Detection_Backend.Models
         {
             get => IsManualHardBrake;
             set { if (value.HasValue) IsManualHardBrake = value.Value; }
+        }
+
+        // Runtime Dynamic Threshold (Parked vs Driving Mode)
+        public double? CustomThresholdG { get; set; }
+        public double? Custom_Threshold_G
+        {
+            get => CustomThresholdG;
+            set { if (value.HasValue) CustomThresholdG = value.Value; }
         }
     }
 }

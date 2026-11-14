@@ -66,6 +66,11 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     @Published var latitude: Double = 0
     @Published var longitude: Double = 0
     
+    // Confirmed Manual Location Override
+    @Published var isManualLocationActive: Bool = false
+    @Published var originalAccidentCoordinate: CLLocationCoordinate2D? = nil
+    @Published var confirmedManualCoordinate: CLLocationCoordinate2D? = nil
+    
     // Live Location Broadcast for active accident
     @Published var activeAccidentId: Int? = nil
     @Published var isLiveTrackingActive: Bool = false
@@ -84,6 +89,11 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     @Published var isTrackRunActive: Bool = false               // Synchronized timer status
     @Published var trackDistanceMeters: Double = 4.0
     @Published var trackDistanceInput: String = "4.0"
+    @Published var stationaryThresholdG: Double = 2.5
+    @Published var movingThresholdG: Double = 1.5
+    @Published var stationaryThresholdInput: String = "2.5"
+    @Published var movingThresholdInput: String = "1.5"
+    @Published var showThresholdSavedMessage: Bool = false
     @Published var trackRunStartTime: Date? = nil
     @Published var lastTrackElapsedTime: Double? = nil
     @Published var liveTrackElapsedString: String = "0.000s"
@@ -95,6 +105,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     @Published var lastTrackAccel: Double? = nil
     @Published var lastTrackGForce: Double? = nil
     private var trackRunTimer: Timer? = nil
+    private var lastUIUpdateTime: Date = .distantPast
     
     // Rolling Telemetry Buffer for Active Driving Mode
     struct DrivingTelemetrySample {
@@ -182,6 +193,14 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     
     override init() {
         super.init()
+        if let savedStat = UserDefaults.standard.value(forKey: "custom_stationary_threshold_g") as? Double, savedStat >= 0.2 {
+            self.stationaryThresholdG = savedStat
+            self.stationaryThresholdInput = String(format: "%.1f", savedStat)
+        }
+        if let savedMov = UserDefaults.standard.value(forKey: "custom_moving_threshold_g") as? Double, savedMov >= 0.2 {
+            self.movingThresholdG = savedMov
+            self.movingThresholdInput = String(format: "%.1f", savedMov)
+        }
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         locationManager.requestWhenInUseAuthorization()
@@ -205,6 +224,15 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         if let loc = locations.last {
+            // Prevent automatic GPS updates from immediately overwriting a confirmed manual location!
+            if isManualLocationActive, let manual = confirmedManualCoordinate {
+                currentLocation = manual
+                DispatchQueue.main.async {
+                    self.latitude = manual.latitude
+                    self.longitude = manual.longitude
+                }
+                return
+            }
             currentLocation = loc.coordinate
             DispatchQueue.main.async {
                 self.latitude = loc.coordinate.latitude
@@ -223,7 +251,11 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         
         // Immediate broadcast if coordinates available
         if let coords = currentLocation {
-            sendLiveLocationUpdate(accidentId: accidentId, coords: coords)
+            if isManualLocationActive {
+                sendConfirmedManualLocationUpdate(accidentId: accidentId, coords: coords)
+            } else {
+                sendLiveLocationUpdate(accidentId: accidentId, coords: coords)
+            }
         }
         
         // Poll GPS broadcast every 3 seconds
@@ -235,6 +267,8 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     
     func broadcastCurrentLocationIfNeeded(newLocation: CLLocation? = nil) {
         guard let accidentId = activeAccidentId, isLiveTrackingActive else { return }
+        // Prevent automatic GPS updates from overwriting manual location
+        if isManualLocationActive { return }
         guard let coord = currentLocation else { return }
         
         let now = Date()
@@ -289,37 +323,120 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         activeAccidentId = nil
     }
     
-    func determineExactSide(dynX: Double, dynY: Double, dynZ: Double, gravZ: Double, gyroMag: Double, isPhoneFall: Bool = false, rotatedPast90Deg: Bool = false) -> String {
+    // Check and bind existing active accident for this vehicle so manual changes update backend
+    func checkActiveAccident() {
+        guard carId > 0 else { return }
+        guard let url = URL(string: "\(API)/DetectAccident/LatestAccident?carId=\(carId)") else { return }
+        
+        URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
+            guard let self = self, let data = data, error == nil else { return }
+            do {
+                if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let accId = json["accidentId"] as? Int {
+                    
+                    let lat = json["latitude"] as? Double ?? 0.0
+                    let lon = json["longitude"] as? Double ?? 0.0
+                    let isManual = json["isManualLocation"] as? Bool ?? false
+                    let origLat = json["originalLatitude"] as? Double ?? 0.0
+                    let origLon = json["originalLongitude"] as? Double ?? 0.0
+                    
+                    DispatchQueue.main.async {
+                        self.activeAccidentId = accId
+                        if isManual && (lat != 0.0 || lon != 0.0) {
+                            self.isManualLocationActive = true
+                            self.confirmedManualCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                        }
+                        if origLat != 0.0 || origLon != 0.0 {
+                            self.originalAccidentCoordinate = CLLocationCoordinate2D(latitude: origLat, longitude: origLon)
+                        }
+                    }
+                }
+            } catch {
+                // Ignore if no accident found
+            }
+        }.resume()
+    }
+    
+    // ================= MANUAL LOCATION OVERRIDE METHODS =================
+    func applyConfirmedManualLocation(_ coord: CLLocationCoordinate2D) {
+        if originalAccidentCoordinate == nil {
+            originalAccidentCoordinate = currentLocation ?? CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        }
+        isManualLocationActive = true
+        confirmedManualCoordinate = coord
+        currentLocation = coord
+        latitude = coord.latitude
+        longitude = coord.longitude
+        
+        // If an active accident is currently tracking, immediately synchronize with backend
+        if let accId = activeAccidentId {
+            sendConfirmedManualLocationUpdate(accidentId: accId, coords: coord)
+        }
+    }
+    
+    func resetToLiveGPS() {
+        isManualLocationActive = false
+        confirmedManualCoordinate = nil
+        
+        if let raw = locationManager.location?.coordinate {
+            currentLocation = raw
+            latitude = raw.latitude
+            longitude = raw.longitude
+        }
+        
+        if let accId = activeAccidentId {
+            guard let url = URL(string: "\(API)/DetectAccident/ResetLocationToGPS?accidentId=\(accId)") else { return }
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            URLSession.shared.dataTask(with: request).resume()
+        }
+    }
+    
+    func sendConfirmedManualLocationUpdate(accidentId: Int, coords: CLLocationCoordinate2D) {
+        guard let url = URL(string: "\(API)/DetectAccident/ChangeLocation") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        
+        let body: [String: Any] = [
+            "accidentId": accidentId,
+            "latitude": coords.latitude,
+            "longitude": coords.longitude,
+            "changedBy": "Victim (In-App Selection)",
+            "role": "victim"
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            if error == nil {
+                DispatchQueue.main.async {
+                    self?.lastBroadcastedLocation = coords
+                    self?.lastBroadcastTime = Date()
+                    print("📍 Confirmed victim location synchronized with backend for Accident #\(accidentId)")
+                }
+            }
+        }.resume()
+    }
+    
+    func determineExactSide(dynX: Double, dynY: Double, dynZ: Double, gravX: Double = 0.0, gravY: Double = -1.0, gravZ: Double = 0.0, gyroMag: Double = 0.0, isPhoneFall: Bool = false, rotatedPast90Deg: Bool = false) -> String {
         // 1. Phone Fall Edge Case: Gated first so drops do not trigger collision or rollover
         if isPhoneFall {
             return "Phone Fall"
         }
         
         // 2. Rollover Check: Inversion past 90 degrees with sustained tumble
-        if rotatedPast90Deg || (gravZ > 0.20 && gyroMag >= 3.0) {
+        let isSideLanded = abs(gravX) > 0.75
+        let isRoofLanded = gravY > 0.60 || (gravZ > 0.30 && gravY > -0.40)
+        let isNormalUpright = gravY < -0.50 && abs(gravX) < 0.50
+        let isNormalFlat = gravZ < -0.50 && abs(gravX) < 0.50
+        let isRolledOverState = !isNormalUpright && !isNormalFlat && (isSideLanded || isRoofLanded)
+
+        if (rotatedPast90Deg && gyroMag >= 2.0) || (isRolledOverState && gyroMag >= 2.5) {
             return "Rollover"
         }
-        
+         
         // 3. Directional Vector Analysis (Impact Side)
-        let lr = dynX // Left/Right axis
-        let fb = dynY // Front/Back axis
-        
-        let absLR = abs(lr)
-        let absFB = abs(fb)
-        
-        if absLR < 0.3 && absFB < 0.3 {
-            return "Front" // Fallback / Minor
-        }
-        
-        if absFB > absLR {
-            if fb > 0 {
-                return (absLR > 0.3) ? (lr > 0 ? "Front-Right" : "Front-Left") : "Front"
-            } else {
-                return (absLR > 0.3) ? (lr > 0 ? "Rear-Right" : "Rear-Left") : "Rear"
-            }
-        } else {
-            return lr > 0 ? "Right" : "Left"
-        }
+        let (side, _) = classifyImpactDirection(ax: dynX, ay: dynY, az: dynZ, gx: gravX, gy: gravY, gz: gravZ)
+        return side
     }
     
     // =========================================================================
@@ -334,6 +451,63 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             if let elapsed = lastTrackElapsedTime, elapsed > 0.05 {
                 liveTrackEstimatedSpeed = (2.0 * val) / elapsed
                 liveTrackEstimatedAccel = (2.0 * val) / (elapsed * elapsed)
+            }
+        }
+    }
+    
+    // RUNTIME THRESHOLD CALIBRATION (COMMITTEE DEMO CUSTOMIZATION)
+    func adjustStationaryThreshold(delta: Double) {
+        let clean = stationaryThresholdInput.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = Double(clean) ?? stationaryThresholdG
+        let newVal = max(0.2, min(10.0, current + delta))
+        stationaryThresholdG = (newVal * 10).rounded() / 10.0
+        stationaryThresholdInput = String(format: "%.1f", stationaryThresholdG)
+        saveCustomThresholds()
+    }
+    
+    func adjustMovingThreshold(delta: Double) {
+        let clean = movingThresholdInput.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = Double(clean) ?? movingThresholdG
+        let newVal = max(0.2, min(10.0, current + delta))
+        movingThresholdG = (newVal * 10).rounded() / 10.0
+        movingThresholdInput = String(format: "%.1f", movingThresholdG)
+        saveCustomThresholds()
+    }
+    
+    func saveCustomThresholds() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        let cleanStationary = stationaryThresholdInput.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMoving = movingThresholdInput.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        var updated = false
+        if let sVal = Double(cleanStationary), sVal >= 0.2 {
+            self.stationaryThresholdG = (sVal * 10).rounded() / 10.0
+            self.stationaryThresholdInput = String(format: "%.1f", self.stationaryThresholdG)
+            updated = true
+        } else {
+            self.stationaryThresholdInput = String(format: "%.1f", self.stationaryThresholdG)
+        }
+        
+        if let mVal = Double(cleanMoving), mVal >= 0.2 {
+            self.movingThresholdG = (mVal * 10).rounded() / 10.0
+            self.movingThresholdInput = String(format: "%.1f", self.movingThresholdG)
+            updated = true
+        } else {
+            self.movingThresholdInput = String(format: "%.1f", self.movingThresholdG)
+        }
+        
+        if updated {
+            UserDefaults.standard.set(self.stationaryThresholdG, forKey: "custom_stationary_threshold_g")
+            UserDefaults.standard.set(self.movingThresholdG, forKey: "custom_moving_threshold_g")
+            logStateTransition(String(format: "⚙️ [THRESHOLD UPDATED] Stationary = %.1fG, Moving = %.1fG", self.stationaryThresholdG, self.movingThresholdG))
+            self.debugStatus = String(format: "⚙️ Thresholds: Parked=%.1fG, Moving=%.1fG", self.stationaryThresholdG, self.movingThresholdG)
+            withAnimation {
+                self.showThresholdSavedMessage = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                withAnimation {
+                    self.showThresholdSavedMessage = false
+                }
             }
         }
     }
@@ -389,13 +563,13 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             let wasRecentBrake = lastHardBrakingTimestamp != nil && now.timeIntervalSince(lastHardBrakingTimestamp!) <= 1.5
             return (false, wasRecentBrake, 0.0, 0.0)
         }
-        
+
         let peakDynG = recent.map { $0.dynMagnitude }.max() ?? 0.0
         let peakTotalG = recent.map { $0.totalMagG }.max() ?? 0.0
         let peakLongitudinalG = recent.map { abs($0.ay) }.max() ?? 0.0
         
-        // 1. Check for genuine collision impact shock (dynMagnitude >= 1.5G or totalMagG >= 2.0G)
-        let hadImpact = peakDynG >= 1.5 || peakTotalG >= 2.0 || peakLongitudinalG >= 1.5
+        // 1. Check for genuine collision impact shock using user-calibrated moving threshold
+        let hadImpact = peakDynG >= self.movingThresholdG || peakTotalG >= (self.movingThresholdG + 0.7) || peakLongitudinalG >= self.movingThresholdG
         
         // 2. Check for true hard braking deceleration without collision impact
         let integratedDecel = recent.reduce(0.0) { sum, item in
@@ -432,7 +606,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             debugStatus = String(format: "💥 Barrier Hit: %.3fs across %.1fm (G=%.2f) — Calculating Force from Speed!", elapsed, trackDistanceMeters, peakG)
             logStateTransition(String(format: "💥 [STOPPING AT DESTINATION: BARRIER HIT] Detected impact shock (peakG=%.2f) on track run (t=%.3fs, d=%.1fm). Transmitting ACCIDENT.", peakG, elapsed, trackDistanceMeters))
             
-            let (classifiedDirection, _) = classifyImpactDirection(ax: accelX, ay: accelY)
+            let (classifiedDirection, _) = classifyImpactDirection(ax: accelX, ay: accelY, az: accelZ, gx: gravityX, gy: gravityY, gz: gravityZ)
             sendImpact(
                 acceleration: max(decelAccel, peakG * 9.81),
                 coords: coords,
@@ -584,6 +758,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         let effectiveDrivingMode = isDrivingMode ?? self.isDrivingMode
         let effectiveTrackDistance = trackDistanceMeters ?? self.trackDistanceMeters
         let effectiveElapsed = elapsedTimeSeconds ?? (effectiveDrivingMode ? self.lastTrackElapsedTime : nil)
+        let currentThresholdG = effectiveDrivingMode ? self.movingThresholdG : self.stationaryThresholdG
         
         var body: [String: Any] = [
             "CarId": effectiveCarId,
@@ -591,6 +766,8 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             "AccidentType": apiAccidentType,
             "Acceleration": acceleration,
             "GForce": gForce,
+            "CustomThresholdG": currentThresholdG,
+            "Custom_Threshold_G": currentThresholdG,
             "ImpactDurationMs": durationMs,
             "ImpactSide": detectedSide,
             "SteeringSide": steeringSide,
@@ -605,8 +782,10 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             "GyroX": gyroX,
             "GyroY": gyroY,
             "GyroZ": gyroZ,
-            "Latitude": coords.latitude,
-            "Longitude": coords.longitude,
+            "Latitude": (isManualLocationActive && confirmedManualCoordinate != nil) ? confirmedManualCoordinate!.latitude : coords.latitude,
+            "Longitude": (isManualLocationActive && confirmedManualCoordinate != nil) ? confirmedManualCoordinate!.longitude : coords.longitude,
+            "IsManualLocation": isManualLocationActive,
+            "ManualLocationSetBy": (isManualLocationActive ? "Victim (Selected Location)" : nil) as Any,
             "Severity": isNoAccident ? "Safe (No Accident)" : ((isFall || isDrivingEdgeCase || isManualHardBrake) ? "Safe (Edge Case)" : (isRollover ? "High" : clientSeverity)),
             "Time": timeIso,
             "IsDrivingMode": effectiveDrivingMode,
@@ -760,14 +939,29 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         print("[\(timestamp)] \(message)")
     }
     
-    /// Phase 1: Classify primary impact direction based solely on theta = atan2(a_y, a_x)
-    /// Ignores gyro orientation angles and resting tilt (a_z) at this exact millisecond.
-    func classifyImpactDirection(ax: Double, ay: Double) -> (event: String, thetaDeg: Double) {
+    /// Phase 1: Classify primary impact direction using 3D acceleration and orientation relative to gravity.
+    /// Supports both:
+    /// - Upright Portrait Mode (|gy| >= |gz|): Top towards sky, screen towards user.
+    ///    * Lateral (Left/Right) = X axis. (ax > 0: hit from Left pushes right; ax < 0: hit from Right pushes left).
+    ///    * Longitudinal (Front/Rear) = Z axis. (az > 0: hit from Front pushes toward user; az < 0: hit from Rear pushes away).
+    /// - Flat Mode (|gz| > |gy|): Phone lying flat on its back.
+    ///    * Lateral (Left/Right) = X axis. (ax > 0: hit from Left; ax < 0: hit from Right).
+    ///    * Longitudinal (Front/Rear) = Y axis. (ay < 0: hit from Front pushes backward; ay > 0: hit from Rear pushes forward).
+    func classifyImpactDirection(
+        ax: Double,
+        ay: Double,
+        az: Double = 0.0,
+        gx: Double = 0.0,
+        gy: Double = -1.0,
+        gz: Double = 0.0
+    ) -> (event: String, thetaDeg: Double) {
+        let isUprightPortrait = abs(gy) >= abs(gz)
+        
         let lr = ax // Left/Right axis
-        let fb = ay // Front/Back axis
+        let fb = (abs(az) > abs(ay) && isUprightPortrait) ? az : ay // Front/Back axis
         let absLR = abs(lr)
         let absFB = abs(fb)
-        let thetaRad = atan2(ay, ax)
+        let thetaRad = atan2(fb, lr)
         let thetaDeg = thetaRad * (180.0 / Double.pi)
         
         let direction: String
@@ -847,26 +1041,28 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             logStateTransition("✅ [PHASE 2 TIMING] Physical motion settled dynamically (||w|| < 30 deg/s for \(String(format: "%.0f", settledMs))ms, total duration: \(String(format: "%.0f", totalElapsedMs))ms).")
         }
         
-        // Calculate static posture angle relative to gravity: phi = acos(|a_z| / |a_total|)
-        let ratio = min(1.0, max(0.0, abs(totZ) / max(totalMagG, 0.0001)))
-        let phiRad = acos(ratio)
-        let phiDeg = phiRad * (180.0 / Double.pi)
+        // Check if vehicle landed on side or roof after collision:
+        let gx = motion.gravity.x
+        let gy = motion.gravity.y
+        let gz = motion.gravity.z
         
-        // Check if vehicle orientation landed upside down on roof (Gz > 0.20 in CoreMotion)
-        let isRoofInverted = motion.gravity.z > 0.20
+        let isSideLanded = abs(gx) > 0.75
+        let isRoofLanded = gy > 0.60 || (gz > 0.30 && gy > -0.40)
+        let isNormalUpright = gy < -0.50 && abs(gx) < 0.50
+        let isNormalFlat = gz < -0.50 && abs(gx) < 0.50
+        let isRolledPostImpact = !isNormalUpright && !isNormalFlat && (isSideLanded || isRoofLanded)
+        
         let finalEvent: String
-        
-        if phiDeg > ROLLOVER_POSTURE_ANGLE_DEG || isRoofInverted {
+        if isRolledPostImpact {
             // Reclassify event as primary_event + " WITH ROLLOVER"
             finalEvent = "\(currentPrimary) WITH ROLLOVER"
-            logStateTransition("🔄 [PHASE 2 RESOLVED] Reclassified event as: [\(finalEvent)] (Post-impact angle phi = \(String(format: "%.1f", phiDeg))° > 60° [ROLLOVER CONFIRMED]).")
+            logStateTransition("🔄 [PHASE 2 RESOLVED] Reclassified event as: [\(finalEvent)] (Vehicle landed on side/roof: gx=\(String(format: "%.2f", gx)), gy=\(String(format: "%.2f", gy)), gz=\(String(format: "%.2f", gz))).")
         } else {
-            // Retain pure primary_event, confirming transient side-impact tilt has resolved
+            // Retain pure primary_event, confirming upright posture
             finalEvent = currentPrimary
-            logStateTransition("🛡️ [PHASE 2 RESOLVED] Retained Pure Primary Event: [\(finalEvent)] (Post-impact angle phi = \(String(format: "%.1f", phiDeg))° <= 60° [TRANSIENT WOBBLE CLEARED]).")
+            logStateTransition("🛡️ [PHASE 2 RESOLVED] Retained Pure Primary Event: [\(finalEvent)] (Upright/Normal orientation confirmed).")
         }
         
-        let coords = currentLocation ?? CLLocationCoordinate2D(latitude: 0, longitude: 0)
         confirmAccident(
             dynX: phase2_peak_ax,
             dynY: phase2_peak_ay,
@@ -915,7 +1111,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         if acc > 350 { return }
         
         let gyroMagnitude = sqrt(gyroX*gyroX + gyroY*gyroY + gyroZ*gyroZ)
-        let detectedSide = classifiedSide ?? determineExactSide(dynX: dynX, dynY: dynY, dynZ: dynZ, gravZ: gravZ, gyroMag: gyroMagnitude, isPhoneFall: isPhoneFall, rotatedPast90Deg: rotatedPast90Deg)
+        let detectedSide = classifiedSide ?? determineExactSide(dynX: dynX, dynY: dynY, dynZ: dynZ, gravX: gravX, gravY: gravY, gravZ: gravZ, gyroMag: gyroMagnitude, isPhoneFall: isPhoneFall, rotatedPast90Deg: rotatedPast90Deg)
         
         let isActuallyFall = isPhoneFall || detectedSide.contains("Fall") || detectedSide.contains("FALL") || detectedSide.contains("DROP")
         let isDrivingEdgeCase = detectedSide.contains("Bump") || detectedSide.contains("Breaker") || detectedSide.contains("Braking") || detectedSide.contains("Drift") || detectedSide.contains("Cornering")
@@ -942,7 +1138,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             self.isTrackRunActive = false
             self.trackRunTimer?.invalidate()
             self.trackRunTimer = nil
-            self.logStateTransition(String(format: "💥 [ACCIDENT CONFIRMED - TIMER STOPPED] Track run stopped at %.3fs across %.1fm for [%@]", capturedElapsed ?? 0.0, self.trackDistanceMeters, detectedSide))
+            self.logStateTransition(String(format: " [ACCIDENT CONFIRMED - TIMER STOPPED] Track run stopped at %.3fs across %.1fm for [%@]", capturedElapsed ?? 0.0, self.trackDistanceMeters, detectedSide))
         }
         
         if isActuallyFall {
@@ -996,6 +1192,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         self.speedBumpFirstPeakTime = nil
         self.lastEdgeCaseSent = Date.distantPast
         self.debugStatus = "Calibrating sensors (100 Hz)…"
+        self.checkActiveAccident()
         
         logStateTransition("🚀 [SENSOR INITIALIZATION] Starting IMU at 100 Hz with Prioritized State Machine & Temporal Phase Separation.")
         
@@ -1031,14 +1228,22 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                 // Dynamic linear acceleration magnitude (without gravity baseline)
                 let dynMagnitude = sqrt(uX*uX + uY*uY + uZ*uZ)
                 
-                // Update Published state for live UI view
-                self.accelX = uX
-                self.accelY = uY
-                self.accelZ = uZ
-                self.gyroX = rX
-                self.gyroY = rY
-                self.gyroZ = rZ
-                self.shakeLevel = dynMagnitude
+                // Update Published state for live UI view (throttled to ~15 Hz to keep ScrollView silky smooth)
+                if now.timeIntervalSince(self.lastUIUpdateTime) >= 0.066 {
+                    self.lastUIUpdateTime = now
+                    self.accelX = uX
+                    self.accelY = uY
+                    self.accelZ = uZ
+                    self.gyroX = rX
+                    self.gyroY = rY
+                    self.gyroZ = rZ
+                    self.shakeLevel = dynMagnitude
+                    
+                    // Normal monitoring status update (when no event is actively pending)
+                    if !self.in_phase_2 && !self.is_freefall_locked && now.timeIntervalSince(self.lastSent) * 1000.0 > self.DEBOUNCE_MS {
+                        self.debugStatus = String(format: "Monitoring (100 Hz): |a_total|=%.2fg (dyn=%.2fg)", totalMagG, dynMagnitude)
+                    }
+                }
                 
                 // Track driving telemetry samples during active driving mode for stopping analysis
                 if self.isDrivingMode || self.isTrackRunActive {
@@ -1252,9 +1457,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                 // VEHICLE COLLISION IMPACT SPIKE EVALUATION: PRIORITIES 2 & PHASE 1
                 // =========================================================================
                 let isTrackRunning = self.isDrivingMode || self.isTrackRunActive
-                let collisionThreshold = isTrackRunning ? 1.5 : 2.5
-                let totalThreshold = isTrackRunning ? 2.2 : self.IMPACT_COLLISION_THRESHOLD_G
-                let isDirectionalTrackSpike = isTrackRunning && (abs(uY) >= 1.4 || abs(uX) >= 1.4)
+                let collisionThreshold = isTrackRunning ? self.movingThresholdG : self.stationaryThresholdG
+                let totalThreshold = isTrackRunning ? (self.movingThresholdG + 0.7) : (self.stationaryThresholdG + 1.5)
+                let isDirectionalTrackSpike = isTrackRunning && (abs(uY) >= self.movingThresholdG || abs(uX) >= self.movingThresholdG)
                 
                 if totalMagG >= totalThreshold || dynMagnitude >= collisionThreshold || isDirectionalTrackSpike {
                     // Interlock: Persistent Free-Fall Latch blocks all vehicle collision checks
@@ -1282,7 +1487,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                     // |a_total| >= Threshold AND Free-fall Flag == False AND Rotational Noise == False
                     // Compute horizontal vector angle: theta = atan2(a_y, a_x)
                     // Ignore gyro orientation angles and resting tilt (a_z) at this exact millisecond!
-                    let (classifiedDirection, thetaDeg) = self.classifyImpactDirection(ax: uX, ay: uY)
+                    let (classifiedDirection, thetaDeg) = self.classifyImpactDirection(ax: uX, ay: uY, az: uZ, gx: gX, gy: gY, gz: gZ)
                     
                     self.primary_event = classifiedDirection
                     self.impact_timestamp = now
@@ -1315,14 +1520,22 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                     let gy = motion.gravity.y
                     let gz = motion.gravity.z
                     
-                    // Pure Gravity Posture Check: Only genuine sideways roll (> 58°) or roof inversion
-                    let isSideRolled = abs(gx) > 0.85 || abs(gy) > 0.85   // Rolled completely onto left/right/top edge
-                    let isTiltedOrFlipped = gz > 0.20                      // Screen inverted face-down on roof
-                    let isRolledOverState = isSideRolled || isTiltedOrFlipped
+                    // Rollover postures:
+                    // 1. Tipped onto lateral side (doors): |gx| > 0.75
+                    let isSideRolled = abs(gx) > 0.75
+                    // 2. Roof inversion (upside down):
+                    // In upright portrait mode: top of phone pointing to ground (gy > 0.60)
+                    // In flat mode: screen facing ground (gz > 0.30 and gy > -0.40)
+                    let isRoofInverted = gy > 0.60 || (gz > 0.30 && gy > -0.40)
                     
-                    // Safe posture angle calculation for display / telemetry (clamped to prevent NaN)
-                    let safeGz = min(1.0, max(0.0, abs(gz)))
-                    let phiDeg = acos(safeGz) * (180.0 / Double.pi)
+                    // Normal driving postures (Upright portrait gy < -0.50 OR Flat gz < -0.50) are NEVER rollovers!
+                    let isNormalUpright = gy < -0.50 && abs(gx) < 0.50
+                    let isNormalFlat = gz < -0.50 && abs(gx) < 0.50
+                    let isRolledOverState = !isNormalUpright && !isNormalFlat && (isSideRolled || isRoofInverted)
+                    
+                    // Safe posture angle calculation relative to normal driving plane
+                    let normalCosine = max(abs(gy), abs(gz))
+                    let phiDeg = acos(min(1.0, max(0.0, normalCosine))) * (180.0 / Double.pi)
                     
                     if isRolledOverState {
                         // 1. Posture Duration Tracker (Continuous time in rolled-over orientation)
@@ -1408,7 +1621,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                     // Requires integrated longitudinal deceleration window (Sum(a_user_y * dt) >= 2.5 m/s)
                     // AND lateral force |a_user_x| < 0.6G
                     // AND total gyro ||gyro|| < 1.5 rad/s (prevents trigger when holding/tilting phone).
-                    self.hardBrakingWindow.append((timestamp: now, ay: uY))
+                    let isUprightForBrake = abs(gY) >= abs(gZ)
+                    let longDecel = isUprightForBrake ? uZ : uY
+                    self.hardBrakingWindow.append((timestamp: now, ay: longDecel))
                     self.hardBrakingWindow.removeAll { now.timeIntervalSince($0.timestamp) > 0.50 }
                     
                     let integratedDecel = self.hardBrakingWindow.reduce(0.0) { sum, item in
@@ -1515,11 +1730,6 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                         self.speedBumpFirstPeakTime = nil
                     }
                 }
-                
-                // Normal monitoring status update (when no event is actively pending)
-                if !self.in_phase_2 && !self.is_freefall_locked && now.timeIntervalSince(self.lastSent) * 1000.0 > self.DEBOUNCE_MS {
-                    self.debugStatus = String(format: "Monitoring (100 Hz): |a_total|=%.2fg (dyn=%.2fg)", totalMagG, dynMagnitude)
-                }
             }
         } else if motionManager.isAccelerometerAvailable {
             // Fallback for hardware without device motion: isolate gravity with high-pass filter
@@ -1540,13 +1750,17 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                 let dynY = y - self.gravityY
                 let dynZ = z - self.gravityZ
                 
-                self.accelX = dynX
-                self.accelY = dynY
-                self.accelZ = dynZ
-                
                 let dynMagnitude = sqrt(dynX*dynX + dynY*dynY + dynZ*dynZ)
                 let linearAcc = dynMagnitude * 9.81
-                self.shakeLevel = dynMagnitude
+                
+                let now = Date()
+                if now.timeIntervalSince(self.lastUIUpdateTime) >= 0.066 {
+                    self.lastUIUpdateTime = now
+                    self.accelX = dynX
+                    self.accelY = dynY
+                    self.accelZ = dynZ
+                    self.shakeLevel = dynMagnitude
+                }
                 
                 self.readCount += 1
                 if self.readCount < self.WARMUP_READS { return }
@@ -1622,6 +1836,7 @@ struct MonitoringScreen: View {
     @Environment(\.presentationMode) var presentationMode
     @State private var showDatasetRecorder: Bool = false
     @State private var datasetRecorderMode: DatasetRecordingMode = .rollover
+    @State private var showChangeLocationMap: Bool = false
     
     var firstLetter: String {
         return uid.isEmpty ? "U" : String(uid.prefix(1)).uppercased()
@@ -1849,6 +2064,127 @@ struct MonitoringScreen: View {
                     .padding(.vertical, 4)
                     .background(Color(white: 0.96))
                     .cornerRadius(6)
+                    
+                    // Threshold Calibration (Parked / Stationary & Moving / Driving)
+                    VStack(spacing: 5) {
+                        HStack {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 11))
+                                .foregroundColor(.orange)
+                            Text("Impact Thresholds (G-Force):")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if viewModel.showThresholdSavedMessage {
+                                Text("✅ Applied")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.green)
+                                    .transition(.opacity)
+                            }
+                        }
+                        
+                        HStack(spacing: 6) {
+                            // Stationary / Parked Threshold
+                            HStack(spacing: 3) {
+                                Text("Parked:")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                                
+                                Button(action: {
+                                    viewModel.adjustStationaryThreshold(delta: -0.1)
+                                }) {
+                                    Image(systemName: "minus.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.gray)
+                                }
+                                .buttonStyle(BorderlessButtonStyle())
+                                
+                                TextField("2.5", text: $viewModel.stationaryThresholdInput)
+                                    .keyboardType(.decimalPad)
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .multilineTextAlignment(.center)
+                                    .frame(width: 36, height: 24)
+                                    .background(Color(white: 0.92))
+                                    .cornerRadius(5)
+                                
+                                Button(action: {
+                                    viewModel.adjustStationaryThreshold(delta: 0.1)
+                                }) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.blue)
+                                }
+                                .buttonStyle(BorderlessButtonStyle())
+                                
+                                Text("G")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.secondary)
+                            }
+                            
+                            Spacer()
+                            
+                            // Moving / Driving Threshold
+                            HStack(spacing: 3) {
+                                Text("Moving:")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                                
+                                Button(action: {
+                                    viewModel.adjustMovingThreshold(delta: -0.1)
+                                }) {
+                                    Image(systemName: "minus.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.gray)
+                                }
+                                .buttonStyle(BorderlessButtonStyle())
+                                
+                                TextField("1.5", text: $viewModel.movingThresholdInput)
+                                    .keyboardType(.decimalPad)
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .multilineTextAlignment(.center)
+                                    .frame(width: 36, height: 24)
+                                    .background(Color(white: 0.92))
+                                    .cornerRadius(5)
+                                
+                                Button(action: {
+                                    viewModel.adjustMovingThreshold(delta: 0.1)
+                                }) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(.blue)
+                                }
+                                .buttonStyle(BorderlessButtonStyle())
+                                
+                                Text("G")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.secondary)
+                            }
+                            
+                            Spacer()
+                            
+                            // Save Button
+                            Button(action: {
+                                viewModel.saveCustomThresholds()
+                            }) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 10))
+                                    Text("Save")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(Color.blue)
+                                .cornerRadius(5)
+                            }
+                            .buttonStyle(BorderlessButtonStyle())
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color(white: 0.96))
+                    .cornerRadius(6)
                 }
                 .padding(12)
                 .background(Color.white)
@@ -2016,225 +2352,87 @@ struct MonitoringScreen: View {
                         SensorRow(label: "Gyroscope (rad/s)", x: viewModel.gyroX, y: viewModel.gyroY, z: viewModel.gyroZ)
                         Divider()
                         HStack {
-                            VStack(alignment: .leading) {
-                                Text("GPS Coordinates").font(.caption).foregroundColor(.gray)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text("GPS Coordinates").font(.caption).foregroundColor(.gray)
+                                    if viewModel.isManualLocationActive {
+                                        Text("MANUAL PIN")
+                                            .font(.system(size: 9, weight: .heavy))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(Color.orange.opacity(0.15))
+                                            .foregroundColor(.orange)
+                                            .cornerRadius(4)
+                                    }
+                                }
                                 Text(String(format: "Lat: %.6f, Lon: %.6f", viewModel.latitude, viewModel.longitude))
                                     .font(.system(size: 14, weight: .medium, design: .monospaced))
                             }
                             Spacer()
+                            
+                            HStack(spacing: 6) {
+                                if viewModel.isManualLocationActive {
+                                    Button(action: {
+                                        viewModel.resetToLiveGPS()
+                                    }) {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "location.fill")
+                                            Text("Reset GPS")
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 6)
+                                        .background(Color(white: 0.92))
+                                        .foregroundColor(.secondary)
+                                        .cornerRadius(8)
+                                    }
+                                }
+                                
+                                Button(action: {
+                                    showChangeLocationMap = true
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "mappin.and.ellipse")
+                                        Text("Change Location")
+                                            .font(.system(size: 12, weight: .bold))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(Color.blue)
+                                    .foregroundColor(.white)
+                                    .cornerRadius(8)
+                                }
+                            }
                         }
                         Divider()
                         // Live detection debug row
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Detection Status").font(.caption).foregroundColor(.gray)
-                                Text(viewModel.debugStatus)
-                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
-                                    .foregroundColor(viewModel.debugStatus.contains("✅") || viewModel.debugStatus.contains("🚨") ? .green : .orange)
-                                
-                                // Shake level bar
-                                let maxShake: Double = 2.0
-                                let pct = min(viewModel.shakeLevel / maxShake, 1.0)
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 4).frame(height: 6).foregroundColor(Color(white: 0.87))
-                                        RoundedRectangle(cornerRadius: 4)
-                                            .frame(width: geo.size.width * CGFloat(pct), height: 6)
-                                            .foregroundColor(pct > 0.3 ? .red : .green)
-                                    }
-                                }.frame(height: 6)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Detection Status").font(.caption).foregroundColor(.gray)
+                            Text(viewModel.debugStatus)
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundColor(viewModel.debugStatus.contains("✅") || viewModel.debugStatus.contains("🚨") ? .green : .orange)
+                            
+                            // Shake level bar
+                            let maxShake: Double = 2.0
+                            let pct = min(viewModel.shakeLevel / maxShake, 1.0)
+                            ZStack(alignment: .leading) {
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(Color(white: 0.87))
+                                    .frame(height: 6)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(pct > 0.3 ? Color.red : Color.green)
+                                    .frame(height: 6)
+                                    .scaleEffect(x: max(0.0001, CGFloat(pct)), y: 1.0, anchor: .leading)
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 6)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(15).background(Color.white).cornerRadius(15)
                 }
                 .padding(.top, 10)
                 
-                // =========================================================================
-                // 4-METER / CUSTOM TEST TRACK RUN CONTROLS (COMMITTEE DEMO)
-                // =========================================================================
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        HStack(spacing: 8) {
-                            ZStack {
-                                Circle()
-                                    .fill(viewModel.isTrackRunActive ? Color.green.opacity(0.2) : Color.blue.opacity(0.15))
-                                    .frame(width: 24, height: 24)
-                                Image(systemName: viewModel.isTrackRunActive ? "timer" : "flag.checkered")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundColor(viewModel.isTrackRunActive ? .green : .blue)
-                            }
-                            Text("TEST TRACK ACCELERATION RUN")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.primary)
-                        }
-                        Spacer()
-                        Text(String(format: "d = %.1fm", viewModel.trackDistanceMeters))
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.blue.opacity(0.12))
-                            .foregroundColor(.blue)
-                            .cornerRadius(6)
-                    }
-                    
-                    // Destination Distance Input Text Box & Quick Presets
-                    HStack(spacing: 8) {
-                        Image(systemName: "ruler.fill")
-                            .font(.system(size: 12))
-                            .foregroundColor(.blue)
-                        
-                        Text("Destination Distance:")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.primary)
-                        
-                        Spacer()
-                        
-                        HStack(spacing: 4) {
-                            TextField("4.0", text: $viewModel.trackDistanceInput)
-                                .keyboardType(.decimalPad)
-                                .font(.system(size: 13, weight: .bold, design: .monospaced))
-                                .multilineTextAlignment(.center)
-                                .frame(width: 55, height: 28)
-                                .background(Color(white: 0.92))
-                                .cornerRadius(6)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(viewModel.isTrackRunActive ? Color.green : Color.blue.opacity(0.4), lineWidth: 1)
-                                )
-                                .disabled(viewModel.isTrackRunActive)
-                                .onChange(of: viewModel.trackDistanceInput) { newVal in
-                                    viewModel.updateTrackDistance(newVal)
-                                }
-                            
-                            Text("m")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundColor(.secondary)
-                        }
-                        
-                        // Preset Buttons
-                        HStack(spacing: 4) {
-                            ForEach(["2.0", "4.0", "6.0"], id: \.self) { preset in
-                                Button(action: {
-                                    viewModel.updateTrackDistance(preset)
-                                }) {
-                                    Text("\(preset)m")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 3)
-                                        .background(viewModel.trackDistanceInput == preset ? Color.blue : Color(white: 0.88))
-                                        .foregroundColor(viewModel.trackDistanceInput == preset ? .white : .primary)
-                                        .cornerRadius(5)
-                                }
-                                .disabled(viewModel.isTrackRunActive)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color(white: 0.97))
-                    .cornerRadius(8)
-                    
-                    // Metrics Row (Elapsed Time, Velocity, Acceleration)
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("ELAPSED TIME")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.secondary)
-                            Text(viewModel.liveTrackElapsedString)
-                                .font(.system(size: 16, weight: .heavy, design: .monospaced))
-                                .foregroundColor(viewModel.isTrackRunActive ? .green : .primary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        
-                        Divider().frame(height: 28)
-                        
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("IMPACT SPEED")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.secondary)
-                            Text(String(format: "%.2f m/s", viewModel.liveTrackEstimatedSpeed))
-                                .font(.system(size: 13, weight: .bold, design: .monospaced))
-                                .foregroundColor(.primary)
-                            Text(String(format: "%.1f km/h", viewModel.liveTrackEstimatedSpeed * 3.6))
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundColor(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        
-                        Divider().frame(height: 28)
-                        
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("CALC ACCEL / G")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.secondary)
-                            Text(String(format: "%.1fm/s²", viewModel.liveTrackEstimatedAccel))
-                                .font(.system(size: 13, weight: .bold, design: .monospaced))
-                                .foregroundColor(.primary)
-                            Text(String(format: "%.2f G", viewModel.liveTrackEstimatedAccel / 9.81))
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.orange)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(10)
-                    .background(Color(white: 0.96))
-                    .cornerRadius(10)
-                    
-                    // Control Action Buttons
-                    if !viewModel.isTrackRunActive {
-                        Button(action: {
-                            viewModel.startTrackRun()
-                        }) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "play.circle.fill")
-                                    .font(.system(size: 16))
-                                Text(String(format: "Start Track Run (%.1fm)", viewModel.trackDistanceMeters))
-                                    .font(.system(size: 14, weight: .bold))
-                            }
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(LinearGradient(gradient: Gradient(colors: [Color.blue, Color(red: 0/255, green: 130/255, blue: 230/255)]), startPoint: .leading, endPoint: .trailing))
-                            .cornerRadius(12)
-                            .shadow(color: Color.blue.opacity(0.3), radius: 4, x: 0, y: 2)
-                        }
-                    } else {
-                        HStack(spacing: 8) {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .scaleEffect(0.75)
-                                Text("Auto-stops at G ≥ 1.5G")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(.green)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            
-                            Button(action: {
-                                viewModel.stopTrackRunManual()
-                            }) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "hand.raised.fill")
-                                        .font(.system(size: 13))
-                                    Text("Stop / Hard Brake")
-                                        .font(.system(size: 12, weight: .bold))
-                                }
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(Color.red)
-                                .cornerRadius(10)
-                                .shadow(color: Color.red.opacity(0.25), radius: 3, x: 0, y: 2)
-                            }
-                        }
-                    }
-                }
-                .padding(15)
-                .background(Color.white)
-                .cornerRadius(15)
-                .shadow(color: Color.black.opacity(0.04), radius: 5, x: 0, y: 2)
-                .padding(.top, 4)
                 
                 // Dataset Recorders: Rollover & Phone Fall
                 HStack(spacing: 8) {
@@ -2280,9 +2478,26 @@ struct MonitoringScreen: View {
             .padding(12)
         }
         .background(Color(white: 0.949).edgesIgnoringSafeArea(.all))
-        .navigationBarHidden(true)
+        .selectVehicleNavigationBarVisibility(true)
         .sheet(isPresented: $showDatasetRecorder) {
             FallDatasetRecorderView(initialMode: datasetRecorderMode)
+        }
+        .sheet(isPresented: $showChangeLocationMap) {
+            LocationPickerMapView(
+                title: "Change Victim Location",
+                subtitle: "Select and confirm your location on the map",
+                initialCoordinate: CLLocationCoordinate2D(latitude: viewModel.latitude, longitude: viewModel.longitude),
+                originalCoordinate: viewModel.originalAccidentCoordinate,
+                userRole: "Victim",
+                accidentId: viewModel.activeAccidentId,
+                onConfirm: { newCoord in
+                    viewModel.applyConfirmedManualLocation(newCoord)
+                    showChangeLocationMap = false
+                },
+                onCancel: {
+                    showChangeLocationMap = false
+                }
+            )
         }
         .onAppear {
             viewModel.carId = carId
@@ -2456,18 +2671,20 @@ struct DamageCard: View {
             Text("\(safeDamage, specifier: "%.0f")%").font(.system(size: 18, weight: .bold)).padding(.vertical, 4)
             Text("Damage").font(.system(size: 11)).foregroundColor(Color(white: 0.667))
             
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 10)
-                        .frame(height: 6)
-                        .foregroundColor(Color(white: 0.867))
-                    
-                    RoundedRectangle(cornerRadius: 10)
-                        .frame(width: geometry.size.width * CGFloat(min(safeDamage, 100)) / 100, height: 6)
-                        .foregroundColor(Color(red: 52/255, green: 152/255, blue: 219/255))
-                }
+            let pct = max(0.0001, CGFloat(min(safeDamage, 100)) / 100.0)
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(white: 0.867))
+                    .frame(height: 6)
+                
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(red: 52/255, green: 152/255, blue: 219/255))
+                    .frame(height: 6)
+                    .scaleEffect(x: pct, y: 1.0, anchor: .leading)
             }
-            .frame(height: 6).padding(.top, 5)
+            .frame(maxWidth: .infinity)
+            .frame(height: 6)
+            .padding(.top, 5)
         }
         .frame(maxWidth: .infinity)
         .padding(15).background(Color.white).cornerRadius(15)

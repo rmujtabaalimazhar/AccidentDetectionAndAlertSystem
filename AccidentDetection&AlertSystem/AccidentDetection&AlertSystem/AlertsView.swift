@@ -25,6 +25,10 @@ struct EmergencyAlert: Identifiable, Decodable {
     let cabinDamage: Double
     let severity: String
     let distanceKm: Double?
+    let originalLocation: String?
+    let isManualLocation: Bool?
+    let manualLocationSetBy: String?
+    let isRescueAcknowledged: Bool?
 }
 
 struct AlertsView: View {
@@ -279,7 +283,10 @@ struct AlertsView: View {
     }
     
     private func markAlertAsSeen(alertId: Int) {
-        guard let url = URL(string: "\(API)/Alerts/MarkAsSeen?alertId=\(alertId)") else { return }
+        let endpoint = mode == .rescue
+            ? "\(API)/Alerts/MarkAsSeen?alertId=\(alertId)&isRescue=true"
+            : "\(API)/Alerts/MarkAsSeen?alertId=\(alertId)"
+        guard let url = URL(string: endpoint) else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         
@@ -700,75 +707,99 @@ struct MetricRow: View {
 struct AccidentLocationTrackingView: View {
     let alert: EmergencyAlert
     @Environment(\.presentationMode) var presentationMode
+    @ObservedObject private var geo = GeolocationService.shared
     
     private let API = AppConfig.apiBaseURL
     
-    @State private var region: MKCoordinateRegion
     @State private var coordinate: CLLocationCoordinate2D?
+    @State private var originalCoordinate: CLLocationCoordinate2D?
     @State private var isLiveActive: Bool = false
+    @State private var isManualLocation: Bool = false
+    @State private var manualSetBy: String? = nil
     @State private var liveStatusText: String = "Connecting…"
     @State private var lastUpdateDate: Date? = nil
     @State private var pollingTimer: Timer? = nil
     @State private var tickerTimer: Timer? = nil
-    @State private var hasInitiallyCentered: Bool = false
+    
+    @State private var showChangeLocationSheet: Bool = false
+    @State private var showSetFamilyLocationSheet: Bool = false
+    @State private var familyMemberCustomCoordinate: CLLocationCoordinate2D? = nil
+    @State private var guardianBaseCoordinate: CLLocationCoordinate2D? = nil
+    @State private var isResettingToGps: Bool = false
+    @State private var actionErrorMessage: String? = nil
+    
+    private var currentUserRole: String {
+        NotificationManager.shared.currentUserRole?.lowercased() ?? "user"
+    }
+    
+    private var isAuthorizedToChangeLocation: Bool {
+        let role = currentUserRole
+        return role == "rescue" || role == "user" || role == "guardian" || role == "admin"
+    }
+    
+    private func resolveFamilyMemberLocation(for target: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
+        // 1. If guardian has explicitly set their own custom location on the map, use it
+        if let custom = familyMemberCustomCoordinate {
+            return custom
+        }
+        
+        // 2. Physical device with valid GPS in realistic driving vicinity (< 500 km)
+        #if !targetEnvironment(simulator)
+        if let gps = geo.currentCoordinate {
+            let distKm = GeolocationService.distanceInKm(from: gps, to: target)
+            if distKm < 500.0 {
+                return gps
+            }
+        }
+        #else
+        // In simulator: only use simulator GPS if it's within realistic vicinity and not Apple default (Cupertino)
+        if let gps = geo.currentCoordinate {
+            let distKm = GeolocationService.distanceInKm(from: gps, to: target)
+            if distKm < 500.0 && gps.longitude > -100.0 {
+                return gps
+            }
+        }
+        #endif
+        
+        // 3. Testing on emulator / sitting in the same place without manual changes:
+        // Guardian is at the initial accident location (same location where user is testing)
+        if let base = guardianBaseCoordinate {
+            return base
+        }
+        if let orig = originalCoordinate {
+            return orig
+        }
+        return target
+    }
     
     init(alert: EmergencyAlert) {
         self.alert = alert
         let coord = GeolocationService.parseCoordinate(from: alert.location) ?? CLLocationCoordinate2D(latitude: 33.6844, longitude: 73.0479)
+        let orig = GeolocationService.parseCoordinate(from: alert.originalLocation ?? alert.location)
+        
         _coordinate = State(initialValue: coord)
-        _region = State(initialValue: MKCoordinateRegion(
-            center: coord,
-            span: MKCoordinateSpan(latitudeDelta: 0.015, longitudeDelta: 0.015)
-        ))
+        _originalCoordinate = State(initialValue: orig)
+        _isManualLocation = State(initialValue: alert.isManualLocation ?? false)
+        _manualSetBy = State(initialValue: alert.manualLocationSetBy)
+        _guardianBaseCoordinate = State(initialValue: orig ?? coord)
     }
     
     var body: some View {
         NavigationView {
             ZStack(alignment: .bottom) {
-                // Map
+                // In-App Apple MapKit Map with MKDirections road route
                 if let target = coordinate {
-                    Map(coordinateRegion: $region, annotationItems: [MapPinItem(coordinate: target)]) { item in
-                        MapAnnotation(coordinate: item.coordinate) {
-                            VStack(spacing: 2) {
-                                Image(systemName: "car.circle.fill")
-                                    .font(.system(size: 36))
-                                    .foregroundColor(.red)
-                                    .background(Circle().fill(Color.white).frame(width: 32, height: 32))
-                                    .shadow(color: .red.opacity(0.4), radius: 6)
-                                Text(alert.driverName)
-                                    .font(.caption2.bold())
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.black.opacity(0.75))
-                                    .cornerRadius(6)
-                            }
-                        }
-                    }
-                    .edgesIgnoringSafeArea(.all)
+                    let userLoc = resolveFamilyMemberLocation(for: target)
                     
-                    // Floating Top-Right Recenter Button
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Button(action: {
-                                withAnimation(.easeInOut(duration: 0.5)) {
-                                    region.center = target
-                                }
-                            }) {
-                                Image(systemName: "location.fill")
-                                    .font(.system(size: 15, weight: .bold))
-                                    .foregroundColor(.blue)
-                                    .frame(width: 38, height: 38)
-                                    .background(Color.white)
-                                    .clipShape(Circle())
-                                    .shadow(color: Color.black.opacity(0.2), radius: 5, y: 2)
-                            }
-                            .padding(.trailing, 16)
-                            .padding(.top, 16)
-                        }
-                        Spacer()
-                    }
+                    InAppRouteMapView(
+                        userCoordinate: userLoc,
+                        victimCoordinate: target,
+                        originalCoordinate: originalCoordinate,
+                        driverName: alert.driverName,
+                        isManualLocation: isManualLocation,
+                        manualSetBy: manualSetBy
+                    )
+                    .edgesIgnoringSafeArea(.all)
                 } else {
                     VStack {
                         Image(systemName: "location.slash.fill")
@@ -781,56 +812,73 @@ struct AccidentLocationTrackingView: View {
                             .font(.caption)
                             .foregroundColor(.gray)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 
-                // Floating Bottom Card
-                VStack(alignment: .leading, spacing: 12) {
+                // Floating Bottom Details & Controls Card
+                VStack(alignment: .leading, spacing: 10) {
+                    if let err = actionErrorMessage {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(.red)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundColor(.red)
+                            Spacer()
+                        }
+                    }
+                    
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text("Accident Location")
+                                Text("Victim Location")
                                     .font(.caption)
                                     .foregroundColor(.gray)
                                 
-                                // Live Status Badge
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(isLiveActive ? Color.green : Color.orange)
-                                        .frame(width: 6, height: 6)
-                                    Text(liveStatusText)
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundColor(isLiveActive ? Color.green : Color.orange)
+                                // Live / Manual Status Badge
+                                if isManualLocation {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: 8))
+                                        Text("Confirmed Location")
+                                            .font(.system(size: 10, weight: .bold))
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.15))
+                                    .foregroundColor(.orange)
+                                    .cornerRadius(6)
+                                } else {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(isLiveActive ? Color.green : Color.orange)
+                                            .frame(width: 6, height: 6)
+                                        Text(liveStatusText)
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundColor(isLiveActive ? Color.green : Color.orange)
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background((isLiveActive ? Color.green : Color.orange).opacity(0.12))
+                                    .cornerRadius(6)
                                 }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background((isLiveActive ? Color.green : Color.orange).opacity(0.12))
-                                .cornerRadius(6)
                             }
                             
                             let displayCoord = coordinate != nil ? GeolocationService.formatCoordinate(coordinate!) : alert.location
                             Text(displayCoord)
                                 .font(.system(size: 14, weight: .bold, design: .monospaced))
-                        }
-                        Spacer()
-                        if let coord = coordinate {
-                            Button(action: {
-                                GeolocationService.openAppleMaps(destination: coord, name: "\(alert.driverName) Accident")
-                            }) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
-                                    Text("Open Maps")
-                                }
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color.blue)
-                                .cornerRadius(10)
+                            
+                            if isManualLocation, let setBy = manualSetBy, !setBy.isEmpty {
+                                Text("Updated by \(setBy)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
                             }
                         }
+                        
+                        Spacer()
                     }
                     
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Text("Driver: \(alert.driverName)")
                             .font(.caption.weight(.semibold))
                         Text("•")
@@ -843,20 +891,140 @@ struct AccidentLocationTrackingView: View {
                             .foregroundColor(info.bg)
                     }
                     .foregroundColor(Color(white: 0.3))
+                    
+                    Divider().padding(.vertical, 2)
+                    
+                    // Authorized User Location Change Controls
+                    if isAuthorizedToChangeLocation {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                // Family side is view/track-only for the victim's location;
+                                // the "Change Victim Location" button has been removed.
+                                Button(action: {
+                                    showSetFamilyLocationSheet = true
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "person.crop.circle.badge.checkmark")
+                                        Text("Set My Location")
+                                            .font(.system(size: 12, weight: .bold))
+                                    }
+                                    .foregroundColor(.blue)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 10)
+                                    .background(Color.blue.opacity(0.12))
+                                    .cornerRadius(10)
+                                }
+                                
+                                if familyMemberCustomCoordinate != nil {
+                                    Button(action: {
+                                        familyMemberCustomCoordinate = nil
+                                    }) {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "arrow.counterclockwise")
+                                            Text("Reset My Loc")
+                                                .font(.system(size: 12, weight: .semibold))
+                                        }
+                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 10)
+                                        .background(Color(white: 0.92))
+                                        .cornerRadius(10)
+                                    }
+                                }
+                                
+                                if isManualLocation {
+                                    Button(action: {
+                                        resetLocationToGPS()
+                                    }) {
+                                        HStack(spacing: 4) {
+                                            if isResettingToGps {
+                                                ProgressView()
+                                                    .progressViewStyle(CircularProgressViewStyle(tint: .primary))
+                                            } else {
+                                                Image(systemName: "arrow.counterclockwise")
+                                                Text("Reset GPS")
+                                                    .font(.system(size: 12, weight: .semibold))
+                                            }
+                                        }
+                                        .foregroundColor(.primary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 10)
+                                        .background(Color(white: 0.92))
+                                        .cornerRadius(10)
+                                    }
+                                    .disabled(isResettingToGps)
+                                }
+                            }
+                            
+                            Text("Authorized as \(currentUserRole.capitalized)")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        }
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 10))
+                            Text("View Only • Location modifications restricted to authorized family & rescue responders")
+                                .font(.system(size: 10))
+                        }
+                        .foregroundColor(.secondary)
+                    }
                 }
-                .padding(16)
+                .padding(14)
                 .background(Color.white)
                 .cornerRadius(18)
                 .shadow(color: Color.black.opacity(0.12), radius: 10, y: -2)
                 .padding(14)
             }
-            .navigationTitle("Live Driver Location")
+            .navigationTitle("Live Route & Tracking")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") {
                         presentationMode.wrappedValue.dismiss()
                     }
+                }
+            }
+            .sheet(isPresented: $showChangeLocationSheet) {
+                if let target = coordinate {
+                    LocationPickerMapView(
+                        title: "Update Victim Location",
+                        subtitle: "Drag pin or tap map to update coordinates for \(alert.driverName)",
+                        initialCoordinate: target,
+                        originalCoordinate: originalCoordinate,
+                        userRole: currentUserRole,
+                        accidentId: alert.accidentId,
+                        onConfirm: { newCoord in
+                            self.coordinate = newCoord
+                            self.isManualLocation = true
+                            self.manualSetBy = "Authorized \(currentUserRole.capitalized)"
+                            self.showChangeLocationSheet = false
+                            self.fetchLiveLocation()
+                        },
+                        onCancel: {
+                            self.showChangeLocationSheet = false
+                        }
+                    )
+                }
+            }
+            .sheet(isPresented: $showSetFamilyLocationSheet) {
+                if let target = coordinate {
+                    let initialLoc = resolveFamilyMemberLocation(for: target)
+                    LocationPickerMapView(
+                        title: "Set Your Location",
+                        subtitle: "Select your location as the family member / responder",
+                        initialCoordinate: initialLoc,
+                        originalCoordinate: nil,
+                        userRole: "Family Member",
+                        accidentId: nil,
+                        onConfirm: { newCoord in
+                            self.familyMemberCustomCoordinate = newCoord
+                            self.showSetFamilyLocationSheet = false
+                        },
+                        onCancel: {
+                            self.showSetFamilyLocationSheet = false
+                        }
+                    )
                 }
             }
             .onAppear {
@@ -892,6 +1060,32 @@ struct AccidentLocationTrackingView: View {
         tickerTimer = nil
     }
     
+    private func resetLocationToGPS() {
+        isResettingToGps = true
+        actionErrorMessage = nil
+        
+        guard let url = URL(string: "\(API)/DetectAccident/ResetLocationToGPS?accidentId=\(alert.accidentId)") else {
+            isResettingToGps = false
+            return
+        }
+        
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            DispatchQueue.main.async {
+                self.isResettingToGps = false
+                if let error = error {
+                    self.actionErrorMessage = "Reset error: \(error.localizedDescription)"
+                    return
+                }
+                self.isManualLocation = false
+                self.manualSetBy = nil
+                self.fetchLiveLocation()
+            }
+        }.resume()
+    }
+    
     private func fetchLiveLocation() {
         guard let url = URL(string: "\(API)/DetectAccident/LiveLocation?accidentId=\(alert.accidentId)") else { return }
         
@@ -911,22 +1105,28 @@ struct AccidentLocationTrackingView: View {
                     
                     let newCoord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                     let status = json["status"] as? String ?? "LIVE"
+                    let isManual = json["isManualLocation"] as? Bool ?? (status == "MANUAL")
+                    let setBy = json["manualLocationSetBy"] as? String
+                    
+                    let origLat = json["originalLatitude"] as? Double
+                    let origLon = json["originalLongitude"] as? Double
                     
                     DispatchQueue.main.async {
                         self.coordinate = newCoord
+                        self.isManualLocation = isManual
+                        self.manualSetBy = setBy
                         self.isLiveActive = (status == "LIVE")
                         self.lastUpdateDate = Date()
-                        self.updateStatusText()
                         
-                        // Keep camera tracking sensible without fighting user's manual pan/zoom
-                        let deltaLat = abs(self.region.center.latitude - newCoord.latitude)
-                        let deltaLon = abs(self.region.center.longitude - newCoord.longitude)
-                        if !self.hasInitiallyCentered || deltaLat > self.region.span.latitudeDelta * 0.40 || deltaLon > self.region.span.longitudeDelta * 0.40 {
-                            withAnimation(.easeInOut(duration: 0.8)) {
-                                self.region.center = newCoord
+                        if let olat = origLat, let olon = origLon, (olat != 0.0 || olon != 0.0) {
+                            let orig = CLLocationCoordinate2D(latitude: olat, longitude: olon)
+                            self.originalCoordinate = orig
+                            if self.guardianBaseCoordinate == nil {
+                                self.guardianBaseCoordinate = orig
                             }
-                            self.hasInitiallyCentered = true
                         }
+                        
+                        self.updateStatusText()
                     }
                 }
             } catch {
@@ -941,7 +1141,9 @@ struct AccidentLocationTrackingView: View {
             return
         }
         let elapsed = Int(Date().timeIntervalSince(last))
-        if isLiveActive {
+        if isManualLocation {
+            liveStatusText = "Confirmed Manual Location"
+        } else if isLiveActive {
             if elapsed <= 2 {
                 liveStatusText = "Live • Just now"
             } else if elapsed < 60 {

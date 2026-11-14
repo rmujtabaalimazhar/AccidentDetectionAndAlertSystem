@@ -312,6 +312,12 @@ struct VehicleScreen: View {
                 )
                 .navigationTitle("Select Vehicle")
                 .navigationBarTitleDisplayMode(.inline)
+                .selectVehicleNavigationBarVisibility(false)
+                .background(
+                    NavigationConfigurator { nav in
+                        nav.setNavigationBarHidden(false, animated: false)
+                    }
+                )
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button(action: { showFamilyMembers = true }) {
@@ -333,7 +339,6 @@ struct VehicleScreen: View {
                     }
                 }
             }
-            .navigationViewStyle(StackNavigationViewStyle())
             .background(Color(red: 233/255, green: 227/255, blue: 221/255).edgesIgnoringSafeArea(.all))
             .sheet(isPresented: $showFamilyMembers) {
                 FamilyMembersView(uid: uid)
@@ -350,6 +355,7 @@ struct VehicleScreen: View {
                 fetchUserVehicles()
             }
         }
+        .navigationViewStyle(StackNavigationViewStyle())
     }
     
     struct CarCardView: View {
@@ -403,3 +409,53 @@ struct VehicleScreen: View {
         }
     }
 }
+
+// MARK: - Navigation Bar Restoration Helper
+struct NavigationConfigurator: UIViewControllerRepresentable {
+    var configure: (UINavigationController) -> Void
+    
+    class ConfigViewController: UIViewController {
+        var configure: ((UINavigationController) -> Void)?
+        
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            if let nav = navigationController {
+                configure?(nav)
+            }
+        }
+        
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            if let nav = navigationController {
+                configure?(nav)
+            }
+        }
+    }
+    
+    func makeUIViewController(context: Context) -> ConfigViewController {
+        let vc = ConfigViewController()
+        vc.view.backgroundColor = .clear
+        vc.configure = configure
+        return vc
+    }
+    
+    func updateUIViewController(_ uiViewController: ConfigViewController, context: Context) {
+        uiViewController.configure = configure
+        if let nav = uiViewController.navigationController {
+            configure(nav)
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func selectVehicleNavigationBarVisibility(_ isHidden: Bool) -> some View {
+        if #available(iOS 16.0, *) {
+            self.toolbar(isHidden ? .hidden : .visible, for: .navigationBar)
+                .navigationBarHidden(isHidden)
+        } else {
+            self.navigationBarHidden(isHidden)
+        }
+    }
+}
+

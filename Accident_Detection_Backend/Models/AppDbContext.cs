@@ -46,6 +46,7 @@ namespace Accident_Detection_Backend.Models
         public DbSet<Rescue> Rescues { get; set; }
         public DbSet<Alert> Alerts { get; set; }
         public DbSet<DeviceToken> DeviceTokens { get; set; }
+        public DbSet<AccidentLocationHistory> AccidentLocationHistories { get; set; }
         
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {

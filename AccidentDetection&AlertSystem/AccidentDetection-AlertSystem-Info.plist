@@ -6,7 +6,11 @@
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Accident Detection requires local network access to communicate with the backend server.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>

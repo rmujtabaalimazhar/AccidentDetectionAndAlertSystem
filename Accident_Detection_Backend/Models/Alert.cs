@@ -21,6 +21,9 @@ namespace Accident_Detection_Backend.Models
         [Column("Status")]
         public bool Status { get; set; } = false;
 
+        [Column("IsRescueAcknowledged")]
+        public bool IsRescueAcknowledged { get; set; } = false;
+
         // Navigation Property
         [ForeignKey("Accident_Id")]
         [JsonIgnore]

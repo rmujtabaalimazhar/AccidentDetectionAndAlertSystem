@@ -19,7 +19,7 @@ namespace AccidentDetectionApi.Controllers
         private readonly ScalingFactors _scaling;
 
         // In-memory thread-safe cache for victim live GPS tracking (ultra-fast polling without database thrashing)
-        private static readonly ConcurrentDictionary<int, (double Latitude, double Longitude, DateTime UpdatedAt)> _liveLocations = new();
+        private static readonly ConcurrentDictionary<int, (double Latitude, double Longitude, DateTime UpdatedAt, bool IsManual, string? SetBy)> _liveLocations = new();
 
         public DetectAccidentController(
             AppDbContext context,
@@ -278,12 +278,27 @@ namespace AccidentDetectionApi.Controllers
                 // ======================================================================
                 // If Tier 1 (Phone Fall) is FALSE, evaluate Real Accidents:
                 // 2A. ROLLOVER DETECTION:
-                //   CHECK: (totalGyro > 50.0 rad/s OR AccelZ < -1.3G OR GravityZ > 0.20)
+                // Only trigger rollover for violent high-speed rotation (> 50.0 rad/s),
+                // genuine roof inversion (gravity flipped upside down) with rotation,
+                // or genuine door-edge side tip (|gx| > 0.75) with rotation.
+                // A phone held upright portrait (gy ≈ -1.0) or flat (gz ≈ -1.0) is NOT rolled over!
                 bool isViolentRotation = totalGyro > 50.0;
-                bool isUpsideDown = request.AccelZ < -1.3 || a_user_z < -1.3;
-                bool isRoofInverted = request.GravityZ.HasValue && request.GravityZ.Value > 0.20;
-                bool isExplicitRollover = !string.IsNullOrWhiteSpace(request.ImpactSide) && request.ImpactSide.Contains("Rollover", StringComparison.OrdinalIgnoreCase);
-                bool isRollover = isExplicitRollover || isViolentRotation || isUpsideDown || isRoofInverted;
+                double gX = request.GravityX ?? 0.0;
+                double gY = request.GravityY ?? -1.0;
+                double gZ = request.GravityZ ?? 0.0;
+                bool isUpright = Math.Abs(gY) >= Math.Abs(gZ);
+
+                bool isRoofInverted = isUpright ? (gY > 0.60 && totalGyro >= 2.0) : (gZ > 0.30 && totalGyro >= 2.0);
+                bool isSideRolled = Math.Abs(gX) > 0.75 && totalGyro >= 2.0;
+
+                bool isExplicitRollover = !string.IsNullOrWhiteSpace(request.ImpactSide) &&
+                    request.ImpactSide.Contains("Rollover", StringComparison.OrdinalIgnoreCase) &&
+                    !request.ImpactSide.Contains("Left", StringComparison.OrdinalIgnoreCase) &&
+                    !request.ImpactSide.Contains("Right", StringComparison.OrdinalIgnoreCase) &&
+                    !request.ImpactSide.Contains("Front", StringComparison.OrdinalIgnoreCase) &&
+                    !request.ImpactSide.Contains("Rear", StringComparison.OrdinalIgnoreCase);
+
+                bool isRollover = isViolentRotation || isRoofInverted || isSideRolled || isExplicitRollover;
 
                 // 2B. DIRECTIONAL IMPACT / SIDE COLLISION (Signed 2D Axis Matrix):
                 //   CHECK: Peak dynamic acceleration a_user_mag >= 2.5G (or 1.5G in active driving / explicit impact)
@@ -294,14 +309,15 @@ namespace AccidentDetectionApi.Controllers
                      request.AccidentType.Contains("Rear", StringComparison.OrdinalIgnoreCase) ||
                      request.AccidentType.Contains("Side", StringComparison.OrdinalIgnoreCase));
 
-                double impactGThreshold = isDrivingMode ? 1.5 : 2.5;
+                double impactGThreshold = request.CustomThresholdG ?? (isDrivingMode ? 1.5 : 2.5);
                 bool isDirectionalImpact = a_user_mag_G >= impactGThreshold || gForce >= impactGThreshold || isExplicitImpact;
 
                 if (isRollover || isDirectionalImpact)
                 {
-                    // DIRECTION MATRIX (Strictly isolated to signed X-Y plane):
+                    // DIRECTION MATRIX (Exact previous directional hierarchy):
+                    bool isUprightPortrait = Math.Abs(gY) >= Math.Abs(gZ);
                     double lr = a_user_x;
-                    double fb = a_user_y;
+                    double fb = (Math.Abs(a_user_z) > Math.Abs(a_user_y) && isUprightPortrait) ? a_user_z : a_user_y;
                     double absLR = Math.Abs(lr);
                     double absFB = Math.Abs(fb);
 
@@ -318,7 +334,7 @@ namespace AccidentDetectionApi.Controllers
                     }
                     else
                     {
-                        impactSide = lr > 0 ? "Right" : "Left"; // ACCURATE SIDE IMPACT SELECTION
+                        impactSide = lr > 0 ? "Right" : "Left"; // ACCURATE SIDE IMPACT SELECTION (NEVER CORNERS)
                     }
 
                     // If caller explicitly supplied a valid ImpactSide from dynamic sensor filtering, honor it
@@ -337,9 +353,13 @@ namespace AccidentDetectionApi.Controllers
                         accidentType = "Rollover";
                         impactSide = "Rollover";
                     }
-                    else if (absFB > absLR)
+                    else if (impactSide.Contains("Front", StringComparison.OrdinalIgnoreCase))
                     {
-                        accidentType = fb > 0 ? "Frontal Collision" : "Rear Collision";
+                        accidentType = "Frontal Collision";
+                    }
+                    else if (impactSide.Contains("Rear", StringComparison.OrdinalIgnoreCase))
+                    {
+                        accidentType = "Rear Collision";
                     }
                     else
                     {
@@ -360,6 +380,8 @@ namespace AccidentDetectionApi.Controllers
 
                     // Propagate force starting from mapped Chassis Node (Front:2, FL:1, FR:3, L:17, R:18, Rear:20, RL:19, RR:21)
                     int startNode = ResolveStartNode(nodeEntities, categoryId, impactSide);
+
+                    
                     var absorptionMap = nodeEntities.ToDictionary(n => n.Node_Id, n => (double)(n.Force ?? 0.0m));
                     var (nodeForces, deadEndForces) = PropagateForceThroughChassis(connectionEntities, absorptionMap, startNode, realWorldForceNewtons, isRollover);
                     double totalDeadEndForce = deadEndForces.Values.Sum();
@@ -429,10 +451,20 @@ namespace AccidentDetectionApi.Controllers
 
                     DateTime eventTime = request.Time ?? DateTime.Now;
 
+                    bool isPreAccidentManual = request.IsManualLocation;
+                    string manualSetByChanger = !string.IsNullOrWhiteSpace(request.ManualLocationSetBy)
+                        ? request.ManualLocationSetBy.Trim()
+                        : "Victim (Selected Location)";
+
                     var accidentRecord = new Accident
                     {
                         Car_Id = car.Car_Id,
                         Location = locationStr,
+                        OriginalLocation = locationStr,
+                        CurrentLocation = locationStr,
+                        IsManualLocation = isPreAccidentManual,
+                        ManualLocationSetBy = isPreAccidentManual ? manualSetByChanger : null,
+                        ManualLocationUpdatedAt = isPreAccidentManual ? eventTime : null,
                         Impact_Side = impactSide,
                         ImpactForce = (decimal)realWorldForceNewtons,
                         CabinForce = (decimal)cabinDamagePercent,
@@ -442,6 +474,36 @@ namespace AccidentDetectionApi.Controllers
 
                     db.Accidents.Add(accidentRecord);
                     await db.SaveChangesAsync();
+
+                    try
+                    {
+                        db.AccidentLocationHistories.Add(new AccidentLocationHistory
+                        {
+                            Accident_Id = accidentRecord.Accident_Id,
+                            Location = locationStr,
+                            IsManual = isPreAccidentManual,
+                            ChangedBy = isPreAccidentManual ? manualSetByChanger : "Initial Crash Site",
+                            ChangedAt = eventTime
+                        });
+                        await db.SaveChangesAsync();
+
+                        // Cache in live locations
+                        var parsedInitCoords = ParseCoordinates(locationStr);
+                        if (parsedInitCoords != null)
+                        {
+                            _liveLocations[accidentRecord.Accident_Id] = (
+                                parsedInitCoords.Value.lat,
+                                parsedInitCoords.Value.lon,
+                                eventTime,
+                                isPreAccidentManual,
+                                isPreAccidentManual ? manualSetByChanger : "Initial Crash Site"
+                            );
+                        }
+                    }
+                    catch (Exception histEx)
+                    {
+                        Console.WriteLine($"[DetectAccident] History log warning: {histEx.Message}");
+                    }
 
                     // Generate Unread Alert Record for Family & Rescue
                     var alert = new Alert
@@ -616,29 +678,228 @@ namespace AccidentDetectionApi.Controllers
 
                 var now = DateTime.UtcNow;
 
-                // 1. Thread-safe in-memory cache for fast polling
-                _liveLocations[request.AccidentId] = (request.Latitude, request.Longitude, now);
-
-                // 2. Persist to existing database Accident.Location column
                 var accident = await db.Accidents.FirstOrDefaultAsync(a => a.Accident_Id == request.AccidentId);
-                if (accident != null)
+                if (accident == null)
+                    return NotFound(new { status = "ERROR", message = "Accident record not found." });
+
+                // Prevent automatic GPS updates from immediately overwriting a confirmed manual location!
+                if (accident.IsManualLocation && !request.IsManual && !request.ResetToGps)
                 {
-                    accident.Location = $"{request.Latitude.ToString(System.Globalization.CultureInfo.InvariantCulture)},{request.Longitude.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
-                    await db.SaveChangesAsync();
+                    var confirmedCoords = ParseCoordinates(accident.CurrentLocation ?? accident.Location);
+                    return Ok(new
+                    {
+                        status = "SUCCESS",
+                        message = "Manual location is locked. Automatic GPS update preserved.",
+                        accidentId = request.AccidentId,
+                        latitude = confirmedCoords?.lat ?? request.Latitude,
+                        longitude = confirmedCoords?.lon ?? request.Longitude,
+                        isManualLocation = true,
+                        setBy = accident.ManualLocationSetBy,
+                        ignored = true,
+                        updatedAt = (accident.ManualLocationUpdatedAt ?? now).ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    });
+                }
+
+                string coordStr = $"{request.Latitude.ToString(System.Globalization.CultureInfo.InvariantCulture)},{request.Longitude.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+
+                if (request.ResetToGps)
+                {
+                    accident.IsManualLocation = false;
+                    accident.ManualLocationSetBy = null;
+                    accident.ManualLocationUpdatedAt = null;
+                    accident.CurrentLocation = coordStr;
+
+                    try
+                    {
+                        db.AccidentLocationHistories.Add(new AccidentLocationHistory
+                        {
+                            Accident_Id = accident.Accident_Id,
+                            Location = coordStr,
+                            IsManual = false,
+                            ChangedBy = "Reverted to Live GPS",
+                            ChangedAt = now
+                        });
+                    }
+                    catch { }
+                }
+                else if (request.IsManual)
+                {
+                    accident.IsManualLocation = true;
+                    accident.ManualLocationSetBy = request.ChangedBy ?? "Manual Update";
+                    accident.ManualLocationUpdatedAt = now;
+                    accident.CurrentLocation = coordStr;
+
+                    try
+                    {
+                        db.AccidentLocationHistories.Add(new AccidentLocationHistory
+                        {
+                            Accident_Id = accident.Accident_Id,
+                            Location = coordStr,
+                            IsManual = true,
+                            ChangedBy = request.ChangedBy ?? "Manual Update",
+                            ChangedAt = now
+                        });
+                    }
+                    catch { }
                 }
                 else
                 {
+                    accident.CurrentLocation = coordStr;
+                    if (string.IsNullOrEmpty(accident.OriginalLocation))
+                    {
+                        accident.OriginalLocation = accident.Location;
+                    }
+                }
+
+                await db.SaveChangesAsync();
+
+                // 1. Thread-safe in-memory cache for fast polling
+                _liveLocations[request.AccidentId] = (request.Latitude, request.Longitude, now, accident.IsManualLocation, accident.ManualLocationSetBy);
+
+                return Ok(new
+                {
+                    status = "SUCCESS",
+                    message = accident.IsManualLocation ? "Confirmed manual location saved successfully" : "Live location updated successfully",
+                    accidentId = request.AccidentId,
+                    latitude = request.Latitude,
+                    longitude = request.Longitude,
+                    isManualLocation = accident.IsManualLocation,
+                    setBy = accident.ManualLocationSetBy,
+                    updatedAt = now.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { status = "ERROR", message = ex.Message });
+            }
+        }
+
+        /// <summary>
+        /// Confirms a manual location change by victim, guardian, or rescue.
+        /// POST: api/DetectAccident/ChangeLocation
+        /// </summary>
+        [HttpPost("ChangeLocation")]
+        public async Task<IActionResult> ChangeLocation([FromBody] ChangeLocationRequest request)
+        {
+            try
+            {
+                if (request == null || request.AccidentId <= 0)
+                    return BadRequest(new { status = "ERROR", message = "Valid accidentId is required." });
+
+                if (request.Latitude < -90.0 || request.Latitude > 90.0 || request.Longitude < -180.0 || request.Longitude > 180.0)
+                    return BadRequest(new { status = "ERROR", message = "Coordinates out of valid geographical range." });
+
+                var accident = await db.Accidents.FirstOrDefaultAsync(a => a.Accident_Id == request.AccidentId);
+                if (accident == null)
                     return NotFound(new { status = "ERROR", message = "Accident record not found." });
+
+                var now = DateTime.UtcNow;
+                string newCoords = $"{request.Latitude.ToString(System.Globalization.CultureInfo.InvariantCulture)},{request.Longitude.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+
+                // Ensure OriginalLocation preserves the initial accident site
+                if (string.IsNullOrEmpty(accident.OriginalLocation))
+                {
+                    accident.OriginalLocation = accident.Location;
+                }
+
+                string changer = !string.IsNullOrWhiteSpace(request.ChangedBy)
+                    ? request.ChangedBy.Trim()
+                    : (!string.IsNullOrWhiteSpace(request.Role) ? request.Role.Trim() : "Authorized User");
+
+                accident.CurrentLocation = newCoords;
+                accident.IsManualLocation = true;
+                accident.ManualLocationSetBy = changer;
+                accident.ManualLocationUpdatedAt = now;
+
+                // Log to immutable location history
+                try
+                {
+                    db.AccidentLocationHistories.Add(new AccidentLocationHistory
+                    {
+                        Accident_Id = accident.Accident_Id,
+                        Location = newCoords,
+                        IsManual = true,
+                        ChangedBy = changer,
+                        ChangedAt = now
+                    });
+                }
+                catch (Exception hEx)
+                {
+                    Console.WriteLine($"[DetectAccident] History log warning: {hEx.Message}");
+                }
+
+                await db.SaveChangesAsync();
+
+                // Update in-memory fast cache
+                _liveLocations[request.AccidentId] = (request.Latitude, request.Longitude, now, true, changer);
+
+                return Ok(new
+                {
+                    status = "SUCCESS",
+                    message = "Confirmed location updated and locked against automatic GPS overwrite.",
+                    accidentId = accident.Accident_Id,
+                    latitude = request.Latitude,
+                    longitude = request.Longitude,
+                    originalLocation = accident.OriginalLocation ?? accident.Location,
+                    currentLocation = accident.CurrentLocation,
+                    isManualLocation = true,
+                    changedBy = changer,
+                    updatedAt = now.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { status = "ERROR", message = ex.Message });
+            }
+        }
+
+        /// <summary>
+        /// Reverts a confirmed location back to automatic live GPS streaming.
+        /// POST: api/DetectAccident/ResetLocationToGPS?accidentId=123
+        /// </summary>
+        [HttpPost("ResetLocationToGPS")]
+        public async Task<IActionResult> ResetLocationToGPS([FromQuery] int accidentId)
+        {
+            try
+            {
+                if (accidentId <= 0)
+                    return BadRequest(new { status = "ERROR", message = "Valid accidentId is required." });
+
+                var accident = await db.Accidents.FirstOrDefaultAsync(a => a.Accident_Id == accidentId);
+                if (accident == null)
+                    return NotFound(new { status = "ERROR", message = "Accident record not found." });
+
+                var now = DateTime.UtcNow;
+                accident.IsManualLocation = false;
+                accident.ManualLocationSetBy = null;
+                accident.ManualLocationUpdatedAt = null;
+
+                try
+                {
+                    db.AccidentLocationHistories.Add(new AccidentLocationHistory
+                    {
+                        Accident_Id = accident.Accident_Id,
+                        Location = accident.CurrentLocation ?? accident.Location ?? "0.0,0.0",
+                        IsManual = false,
+                        ChangedBy = "Reverted to Live GPS",
+                        ChangedAt = now
+                    });
+                }
+                catch { }
+
+                await db.SaveChangesAsync();
+
+                if (_liveLocations.TryGetValue(accidentId, out var existing))
+                {
+                    _liveLocations[accidentId] = (existing.Latitude, existing.Longitude, now, false, null);
                 }
 
                 return Ok(new
                 {
                     status = "SUCCESS",
-                    message = "Live location updated successfully",
-                    accidentId = request.AccidentId,
-                    latitude = request.Latitude,
-                    longitude = request.Longitude,
-                    updatedAt = now.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    message = "Manual location cleared. Automatic live GPS broadcast resumed.",
+                    accidentId = accidentId,
+                    isManualLocation = false
                 });
             }
             catch (Exception ex)
@@ -659,6 +920,13 @@ namespace AccidentDetectionApi.Controllers
                 if (accidentId <= 0)
                     return BadRequest(new { status = "ERROR", message = "Valid accidentId is required." });
 
+                var accident = await db.Accidents.FirstOrDefaultAsync(a => a.Accident_Id == accidentId);
+                if (accident == null)
+                    return NotFound(new { status = "ERROR", message = "Accident record not found." });
+
+                // Original accident coordinates
+                var origCoords = ParseCoordinates(accident.OriginalLocation ?? accident.Location);
+
                 // 1. Check in-memory store first
                 if (_liveLocations.TryGetValue(accidentId, out var entry))
                 {
@@ -667,38 +935,34 @@ namespace AccidentDetectionApi.Controllers
                         accidentId = accidentId,
                         latitude = entry.Latitude,
                         longitude = entry.Longitude,
+                        originalLatitude = origCoords?.lat ?? entry.Latitude,
+                        originalLongitude = origCoords?.lon ?? entry.Longitude,
+                        originalLocation = accident.OriginalLocation ?? accident.Location,
+                        isManualLocation = entry.IsManual,
+                        manualLocationSetBy = entry.SetBy,
                         updatedAt = entry.UpdatedAt.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-                        status = "LIVE"
+                        status = entry.IsManual ? "MANUAL" : "LIVE"
                     });
                 }
 
                 // 2. Fallback to database Accident record
-                var accident = await db.Accidents.FirstOrDefaultAsync(a => a.Accident_Id == accidentId);
-                if (accident == null)
-                    return NotFound(new { status = "ERROR", message = "Accident record not found." });
+                var currentCoords = ParseCoordinates(accident.CurrentLocation ?? accident.Location);
 
-                double lat = 0.0;
-                double lon = 0.0;
-
-                if (!string.IsNullOrWhiteSpace(accident.Location))
-                {
-                    var parts = accident.Location.Split(',');
-                    if (parts.Length >= 2 &&
-                        double.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var parsedLat) &&
-                        double.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var parsedLon))
-                    {
-                        lat = parsedLat;
-                        lon = parsedLon;
-                    }
-                }
+                double lat = currentCoords?.lat ?? (origCoords?.lat ?? 0.0);
+                double lon = currentCoords?.lon ?? (origCoords?.lon ?? 0.0);
 
                 return Ok(new
                 {
                     accidentId = accidentId,
                     latitude = lat,
                     longitude = lon,
-                    updatedAt = accident.Time.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-                    status = "LAST_KNOWN"
+                    originalLatitude = origCoords?.lat ?? lat,
+                    originalLongitude = origCoords?.lon ?? lon,
+                    originalLocation = accident.OriginalLocation ?? accident.Location,
+                    isManualLocation = accident.IsManualLocation,
+                    manualLocationSetBy = accident.ManualLocationSetBy,
+                    updatedAt = (accident.ManualLocationUpdatedAt ?? accident.Time).ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                    status = accident.IsManualLocation ? "MANUAL" : "LAST_KNOWN"
                 });
             }
             catch (Exception ex)
@@ -727,7 +991,11 @@ namespace AccidentDetectionApi.Controllers
                     {
                         a.Accident_Id,
                         a.Car_Id,
-                        a.Location,
+                        location = a.OriginalLocation ?? a.Location,
+                        originalLocation = a.OriginalLocation ?? a.Location,
+                        currentLocation = a.CurrentLocation ?? a.Location,
+                        isManualLocation = a.IsManualLocation,
+                        manualLocationSetBy = a.ManualLocationSetBy,
                         a.Impact_Side,
                         impactForce = a.ImpactForce,
                         cabinDamage = a.CabinForce,
@@ -743,6 +1011,75 @@ namespace AccidentDetectionApi.Controllers
             {
                 return StatusCode(500, new { status = "ERROR", message = ex.Message });
             }
+        }
+
+        /// <summary>
+        /// Retrieves the latest accident record for a given car to bind the active accident on victim's dashboard
+        /// GET: api/DetectAccident/LatestAccident?carId=1
+        /// </summary>
+        [HttpGet("LatestAccident")]
+        public async Task<IActionResult> GetLatestAccident([FromQuery] int carId)
+        {
+            try
+            {
+                if (carId <= 0)
+                    return BadRequest(new { status = "ERROR", message = "Valid carId is required" });
+
+                var accident = await db.Accidents
+                    .Where(a => a.Car_Id == carId)
+                    .OrderByDescending(a => a.Accident_Id)
+                    .FirstOrDefaultAsync();
+
+                if (accident == null)
+                    return NotFound(new { status = "ERROR", message = "No accident found for car" });
+
+                var currentCoords = ParseCoordinates(accident.CurrentLocation ?? accident.Location);
+                var origCoords = ParseCoordinates(accident.OriginalLocation ?? accident.Location);
+
+                double lat = currentCoords?.lat ?? (origCoords?.lat ?? 0.0);
+                double lon = currentCoords?.lon ?? (origCoords?.lon ?? 0.0);
+
+                if (_liveLocations.TryGetValue(accident.Accident_Id, out var entry))
+                {
+                    lat = entry.Latitude;
+                    lon = entry.Longitude;
+                }
+
+                return Ok(new
+                {
+                    accidentId = accident.Accident_Id,
+                    carId = accident.Car_Id,
+                    latitude = lat,
+                    longitude = lon,
+                    originalLatitude = origCoords?.lat ?? lat,
+                    originalLongitude = origCoords?.lon ?? lon,
+                    originalLocation = accident.OriginalLocation ?? accident.Location,
+                    currentLocation = accident.CurrentLocation ?? accident.Location,
+                    isManualLocation = accident.IsManualLocation,
+                    manualLocationSetBy = accident.ManualLocationSetBy,
+                    impactSide = accident.Impact_Side,
+                    severity = accident.Severity,
+                    time = accident.Time.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { status = "ERROR", message = ex.Message });
+            }
+        }
+
+        private static (double lat, double lon)? ParseCoordinates(string? locStr)
+        {
+            if (string.IsNullOrWhiteSpace(locStr)) return null;
+
+            var parts = locStr.Split(',');
+            if (parts.Length >= 2 &&
+                double.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double lat) &&
+                double.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double lon))
+            {
+                return (lat, lon);
+            }
+            return null;
         }
 
         private IActionResult NoAccident(string reason)
@@ -819,12 +1156,16 @@ namespace AccidentDetectionApi.Controllers
                 return false;
             }
 
-            if (request.GravityZ.HasValue && request.GravityZ.Value >= _scaling.RolloverRoofInversionGravityZ)
+            double totalGyroMag = Math.Sqrt(request.GyroX * request.GyroX + request.GyroY * request.GyroY + request.GyroZ * request.GyroZ);
+            double gY = request.GravityY ?? -1.0;
+            double gZ = request.GravityZ ?? 0.0;
+            bool isUprightPhone = Math.Abs(gY) >= Math.Abs(gZ);
+            bool isRoofInverted = isUprightPhone ? (gY > 0.60) : (gZ >= _scaling.RolloverRoofInversionGravityZ);
+            if (isRoofInverted && totalGyroMag >= 2.0)
             {
                 return false; // Vehicle inverted on roof
             }
 
-            double totalGyroMag = Math.Sqrt(request.GyroX * request.GyroX + request.GyroY * request.GyroY + request.GyroZ * request.GyroZ);
             if (totalGyroMag > 50.0)
             {
                 // Extreme violent rotation (> 50.0 rad/s) is rollover/violent crash
@@ -1082,13 +1423,17 @@ namespace AccidentDetectionApi.Controllers
                 return request.ImpactSide.Trim();
             }
 
+            double gravY = request.GravityY ?? -1.0;
+            double gravZ = request.GravityZ ?? 0.0;
+            bool isUprightPortrait = Math.Abs(gravY) >= Math.Abs(gravZ);
+
             double lr = request.AccelX;
-            double fb = request.AccelY;
+            double fb = (Math.Abs(request.AccelZ) > Math.Abs(request.AccelY) && isUprightPortrait) ? request.AccelZ : request.AccelY;
 
             if (lr == 0 && fb == 0 && (request.GyroX != 0 || request.GyroY != 0))
             {
                 lr = request.GyroX;
-                fb = request.GyroY;
+                fb = (Math.Abs(request.GyroZ) > Math.Abs(request.GyroY) && isUprightPortrait) ? request.GyroZ : request.GyroY;
             }
 
             double absLR = Math.Abs(lr);

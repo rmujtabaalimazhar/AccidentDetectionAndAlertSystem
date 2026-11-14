@@ -67,6 +67,9 @@ namespace Accident_Detection_Backend.Controllers
                 {
                     Car_Id = request.CarId,
                     Location = request.Location ?? "Unknown",
+                    OriginalLocation = request.Location ?? "Unknown",
+                    CurrentLocation = request.Location ?? "Unknown",
+                    IsManualLocation = false,
                     Impact_Side = request.ImpactSide, // Used ImpactSide from model
                     ImpactForce = (decimal)force,
                     CabinForce = (decimal)damage,

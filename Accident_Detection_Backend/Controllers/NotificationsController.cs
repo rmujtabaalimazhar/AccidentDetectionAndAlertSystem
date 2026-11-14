@@ -141,7 +141,7 @@ namespace Accident_Detection_Backend.Controllers
                         .Include(a => a.Accident)
                             .ThenInclude(acc => acc!.Car)
                                 .ThenInclude(c => c!.User)
-                        .Where(a => a.Status == false &&
+                        .Where(a => a.IsRescueAcknowledged == false &&
                                     a.Alert_Id > lastAlertId &&
                                     a.Accident != null)
                         .OrderByDescending(a => a.Alert_Id)

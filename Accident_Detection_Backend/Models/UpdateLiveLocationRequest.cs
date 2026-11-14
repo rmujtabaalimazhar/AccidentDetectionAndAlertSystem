@@ -21,5 +21,11 @@ namespace Accident_Detection_Backend.Models
         [Required]
         [Range(-180.0, 180.0)]
         public double Longitude { get; set; }
+
+        public bool IsManual { get; set; } = false;
+
+        public string? ChangedBy { get; set; }
+
+        public bool ResetToGps { get; set; } = false;
     }
 }

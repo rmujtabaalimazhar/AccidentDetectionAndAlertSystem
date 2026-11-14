@@ -28,6 +28,10 @@ class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterD
         UserDefaults.standard.string(forKey: "savedUserIdentifier")
     }
     
+    var currentUserName: String? {
+        UserDefaults.standard.string(forKey: "savedUserName")
+    }
+    
     private override init() {
         super.init()
         UNUserNotificationCenter.current().delegate = self
@@ -64,9 +68,12 @@ class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterD
         }
     }
     
-    func setUserSession(role: String, identifier: String) {
+    func setUserSession(role: String, identifier: String, name: String? = nil) {
         UserDefaults.standard.set(role, forKey: "savedUserRole")
         UserDefaults.standard.set(identifier, forKey: "savedUserIdentifier")
+        if let name = name, !name.isEmpty {
+            UserDefaults.standard.set(name, forKey: "savedUserName")
+        }
         
         // Sync cached device token if available
         let token = deviceToken ?? UserDefaults.standard.string(forKey: "savedDeviceToken") ?? UUID().uuidString
@@ -82,6 +89,7 @@ class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterD
     func clearUserSession() {
         UserDefaults.standard.removeObject(forKey: "savedUserRole")
         UserDefaults.standard.removeObject(forKey: "savedUserIdentifier")
+        UserDefaults.standard.removeObject(forKey: "savedUserName")
         stopActivePolling()
     }
     

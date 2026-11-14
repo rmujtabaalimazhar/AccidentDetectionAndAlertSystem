@@ -16,6 +16,19 @@ namespace Accident_Detection_Backend.Models
         [StringLength(255)]
         public string? Location { get; set; }
 
+        [StringLength(255)]
+        public string? OriginalLocation { get; set; }
+
+        [StringLength(255)]
+        public string? CurrentLocation { get; set; }
+
+        public bool IsManualLocation { get; set; } = false;
+
+        [StringLength(100)]
+        public string? ManualLocationSetBy { get; set; }
+
+        public DateTime? ManualLocationUpdatedAt { get; set; }
+
         [StringLength(50)]
         public string? Impact_Side { get; set; }
 

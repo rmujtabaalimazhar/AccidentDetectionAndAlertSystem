@@ -1971,7 +1971,7 @@ struct ConfigureNodes: View {
                             selectedNodeId = node.id
                         }
 
-                        Text("N")
+                        Text("KN")
                             .font(
                                 .system(
                                     size: 12,

@@ -90,7 +90,7 @@ struct ContentView: View {
             )
             
         case .selectVehicle:
-            VehicleScreen(uid: loggedInUid, onLogout: logout)
+            UserHomeDashboardView(uid: loggedInUid, onLogout: logout)
             
         case .adminDashboard:
             AdminDashboard(onLogout: logout)

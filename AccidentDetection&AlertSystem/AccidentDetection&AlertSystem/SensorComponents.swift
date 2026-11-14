@@ -29,6 +29,7 @@ struct SensorVal: View {
             Text(axis).font(.caption2).font(Font.body.weight(.bold)).foregroundColor(.orange)
             Text(String(format: "%.3f", val)).font(.system(size: 14, weight: .medium, design: .monospaced))
         }
+        .frame(minWidth: 68, alignment: .leading)
     }
 }
 
