@@ -90,6 +90,7 @@ class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterD
         UserDefaults.standard.removeObject(forKey: "savedUserRole")
         UserDefaults.standard.removeObject(forKey: "savedUserIdentifier")
         UserDefaults.standard.removeObject(forKey: "savedUserName")
+        UserDefaults.standard.removeObject(forKey: "savedRescueLocation")
         stopActivePolling()
     }
     
@@ -185,6 +186,11 @@ class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterD
                         
                         if alertId > maxAlertId {
                             maxAlertId = alertId
+                        }
+
+                        // Do not trigger notifications for Normal or Low severity incidents
+                        if isNormalOrLowSeverity(severity) {
+                            continue
                         }
                         
                         // Fire native system notification popup
@@ -286,6 +292,12 @@ class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterD
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        let userInfo = notification.request.content.userInfo
+        if let sev = userInfo["severity"] as? String, isNormalOrLowSeverity(sev) {
+            completionHandler([])
+            return
+        }
+
         if #available(iOS 14.0, *) {
             completionHandler([.banner, .sound, .badge, .list])
         } else {

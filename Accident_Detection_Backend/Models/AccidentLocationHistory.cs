@@ -25,7 +25,7 @@ namespace Accident_Detection_Backend.Models
         public string? ChangedBy { get; set; }
 
         [Column("ChangedAt")]
-        public DateTime ChangedAt { get; set; } = DateTime.UtcNow;
+        public DateTime ChangedAt { get; set; } = DateTime.Now;
 
         // Navigation Property
         [ForeignKey("Accident_Id")]

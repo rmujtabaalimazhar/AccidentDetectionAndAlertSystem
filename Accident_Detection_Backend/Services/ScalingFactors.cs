@@ -88,12 +88,21 @@ namespace Accident_Detection_Backend.Services
         }
 
         /// <summary>
-        /// Computes real-world force directly from G-force magnitude and registered vehicle mass.
+        /// Computes real-world force directly from G-force magnitude and registered vehicle mass (Demo 1:10 Froude scaling).
         /// </summary>
         public double CalculateRealWorldForce(double gForceMagnitude, double databaseVehicleMassKg)
         {
             double testRigForceNewtons = TestRigMassKg * (gForceMagnitude * 9.81);
             return ToRealWorldForce(testRigForceNewtons, databaseVehicleMassKg);
+        }
+
+        /// <summary>
+        /// Direct 1:1 full-scale force calculation for Real-World Mode (bypasses 1:1000 Froude ForceScale).
+        /// Formula: F_real = M_veh * (G_eff * 9.81)
+        /// </summary>
+        public double CalculateDirectRealWorldForce(double gForceMagnitude, double databaseVehicleMassKg)
+        {
+            return databaseVehicleMassKg * (gForceMagnitude * 9.81);
         }
 
         /// <summary>

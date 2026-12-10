@@ -29,6 +29,7 @@ struct EmergencyAlert: Identifiable, Decodable {
     let isManualLocation: Bool?
     let manualLocationSetBy: String?
     let isRescueAcknowledged: Bool?
+    let rescueLocation: String?
 }
 
 struct AlertsView: View {
@@ -67,6 +68,14 @@ struct AlertsView: View {
                 VStack(spacing: 0) {
                     // Custom Header
                     headerBar
+
+                    // Rescue Main Page Simulation Mode Selector (Demo 1:10 vs Real-World)
+                    if mode == .rescue {
+                        OperatingModeSwitcherCard(compact: true)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                            .padding(.bottom, 4)
+                    }
                     
                     if isLoading && alerts.isEmpty {
                         Spacer()
@@ -273,8 +282,9 @@ struct AlertsView: View {
                 }
                 guard let data = data else { return }
                 do {
-                let decoded = try JSONDecoder().decode([EmergencyAlert].self, from: data)
-                    self.alerts = decoded
+                    let decoded = try JSONDecoder().decode([EmergencyAlert].self, from: data)
+                    // Filter out Normal or Low severity alerts: only show Moderate, Severe, or Critical alerts
+                    self.alerts = decoded.filter { !isNormalOrLowSeverity($0.severity) }
                 } catch {
                     print("Decode error in alerts: \(error)")
                 }
@@ -324,6 +334,19 @@ func severityBadgeColors(for severity: String) -> (bg: Color, text: Color, icon:
         // None / Safe: Fresh Green filled block
         return (Color(red: 0.15, green: 0.68, blue: 0.35), .white, "checkmark.shield.fill")
     }
+}
+
+/// Evaluates whether a severity level represents Normal or Low severity (AIS 0, AIS 1, Minor, Safe, Low, Normal).
+/// If true, the alert should not be presented or dispatched to guardians and rescue teams.
+func isNormalOrLowSeverity(_ severity: String) -> Bool {
+    let lower = severity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.contains("critical") || lower.contains("fatal") || lower.contains("severe") || lower.contains("serious") || lower.contains("high") || lower.contains("moderate") || lower.contains("medium") || lower.contains("ais 2") || lower.contains("ais 3") || lower.contains("ais 4") || lower.contains("ais 5") || lower.contains("ais 6") {
+        return false
+    }
+    if lower.contains("normal") || lower.contains("low") || lower.contains("minor") || lower.contains("none") || lower.contains("safe") || lower.contains("ais 0") || lower.contains("ais 1") {
+        return true
+    }
+    return false
 }
 
 // ================= ALERT CARD =================
@@ -708,6 +731,7 @@ struct AccidentLocationTrackingView: View {
     let alert: EmergencyAlert
     @Environment(\.presentationMode) var presentationMode
     @ObservedObject private var geo = GeolocationService.shared
+    @ObservedObject private var appMode = AppModeManager.shared
     
     private let API = AppConfig.apiBaseURL
     
@@ -733,17 +757,30 @@ struct AccidentLocationTrackingView: View {
     }
     
     private var isAuthorizedToChangeLocation: Bool {
+        // Real-World Mode disables manual location changing across ALL roles
+        if appMode.isRealWorldMode { return false }
         let role = currentUserRole
         return role == "rescue" || role == "user" || role == "guardian" || role == "admin"
     }
     
     private func resolveFamilyMemberLocation(for target: CLLocationCoordinate2D) -> CLLocationCoordinate2D {
-        // 1. If guardian has explicitly set their own custom location on the map, use it
-        if let custom = familyMemberCustomCoordinate {
+        // 1. Demo Mode ONLY: If user/rescue has explicitly set their own custom location inside this map view, use it
+        if !appMode.isRealWorldMode, let custom = familyMemberCustomCoordinate {
             return custom
         }
         
-        // 2. Physical device with valid GPS in realistic driving vicinity (< 500 km)
+        // 2. Rescue unit (both Demo & Real-World): route from the rescue unit's registered center location to the victim
+        if currentUserRole == "rescue" {
+            if let rescueCenter = GeolocationService.parseCoordinate(from: alert.rescueLocation)
+                ?? GeolocationService.parseCoordinate(from: UserDefaults.standard.string(forKey: "savedRescueLocation")) {
+                return rescueCenter
+            }
+        } else if !appMode.isRealWorldMode, let userSelected = geo.userSelectedCoordinate {
+            // 3. Demo Mode ONLY: Regular user/guardian routes from their Home-screen configured manual pin
+            return userSelected
+        }
+        
+        // 4. Physical device with valid GPS in realistic driving vicinity (< 500 km)
         #if !targetEnvironment(simulator)
         if let gps = geo.currentCoordinate {
             let distKm = GeolocationService.distanceInKm(from: gps, to: target)
@@ -894,7 +931,7 @@ struct AccidentLocationTrackingView: View {
                     
                     Divider().padding(.vertical, 2)
                     
-                    // Authorized User Location Change Controls
+                    // Authorized User Location Change Controls (Demo Mode only; Real-World uses pure Live GPS + Rescue Center)
                     if isAuthorizedToChangeLocation {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 8) {
@@ -956,8 +993,19 @@ struct AccidentLocationTrackingView: View {
                                 }
                             }
                             
-                            Text("Authorized as \(currentUserRole.capitalized)")
+                            Text("Authorized as \(currentUserRole.capitalized) • Demo Mode")
                                 .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        }
+                    } else if appMode.isRealWorldMode {
+                        HStack(spacing: 6) {
+                            Image(systemName: "location.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(red: 16/255, green: 185/255, blue: 129/255))
+                            Text(currentUserRole == "rescue"
+                                 ? "Real-World Mode • Route drawn from Rescue Center to Victim Live GPS"
+                                 : "Real-World Mode • Live GPS Route Tracking (Manual location disabled)")
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundColor(.secondary)
                         }
                     } else {
@@ -1012,10 +1060,12 @@ struct AccidentLocationTrackingView: View {
                     let initialLoc = resolveFamilyMemberLocation(for: target)
                     LocationPickerMapView(
                         title: "Set Your Location",
-                        subtitle: "Select your location as the family member / responder",
+                        subtitle: currentUserRole == "rescue"
+                            ? "Select your rescue unit's current location"
+                            : "Select your location as the family member / responder",
                         initialCoordinate: initialLoc,
                         originalCoordinate: nil,
-                        userRole: "Family Member",
+                        userRole: currentUserRole == "rescue" ? "Rescue" : "Family Member",
                         accidentId: nil,
                         onConfirm: { newCoord in
                             self.familyMemberCustomCoordinate = newCoord

@@ -61,11 +61,15 @@ class UserDashboardViewModel: ObservableObject {
     // Add Vehicle Sheet
     @Published var showAddVehicleSheet: Bool = false
     
+    // User Location Picker Sheet
+    @Published var showLocationPickerSheet: Bool = false
+    
     // Selected alert for tracking
     @Published var selectedAlertForTracking: EmergencyAlert? = nil
     
     init(uid: String) {
         self.uid = uid
+        GeolocationService.shared.loadUserSelectedLocation(for: uid)
         // Restore cached user name if available
         if let cachedName = NotificationManager.shared.currentUserName, !cachedName.isEmpty {
             self.userName = cachedName
@@ -335,7 +339,8 @@ class UserDashboardViewModel: ObservableObject {
             do {
                 let decoded = try JSONDecoder().decode([EmergencyAlert].self, from: data)
                 DispatchQueue.main.async {
-                    self?.alerts = decoded
+                    // Filter out Normal or Low severity alerts: guardians should not receive/see normal or low severity alerts
+                    self?.alerts = decoded.filter { !isNormalOrLowSeverity($0.severity) }
                 }
             } catch {
                 print("[UserDashboard] Alerts decode error: \(error)")
@@ -430,6 +435,23 @@ struct UserHomeDashboardView: View {
         .sheet(isPresented: $viewModel.showAddVehicleSheet) {
             AddVehicleModalSheet(viewModel: viewModel)
         }
+        .sheet(isPresented: $viewModel.showLocationPickerSheet) {
+            LocationPickerMapView(
+                title: "Set Your Location",
+                subtitle: "Configure or change your present location",
+                initialCoordinate: GeolocationService.shared.effectiveCurrentCoordinate,
+                originalCoordinate: nil,
+                userRole: "User",
+                accidentId: nil,
+                onConfirm: { newCoord in
+                    GeolocationService.shared.setUserSelectedLocation(newCoord, for: viewModel.uid)
+                    viewModel.showLocationPickerSheet = false
+                },
+                onCancel: {
+                    viewModel.showLocationPickerSheet = false
+                }
+            )
+        }
         .sheet(item: $viewModel.selectedAlertForTracking) { alert in
             AccidentLocationTrackingView(alert: alert)
         }
@@ -483,6 +505,14 @@ struct UserHomeScreen: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 14)
+                
+                // Main Page Simulation Mode Switcher (Demo 1:10 Track vs Real-World Actual Car)
+                OperatingModeSwitcherCard()
+                    .padding(.horizontal, 20)
+
+                // Configure / Change Present Location Card (Live GPS only in Real-World Mode)
+                PresentLocationHomeCard(viewModel: viewModel)
+                    .padding(.horizontal, 20)
                 
                 // Hero Card: Recently Used Vehicle
                 RecentlyUsedVehicleHeroCard(viewModel: viewModel)
@@ -618,6 +648,115 @@ struct UserHomeScreen: View {
         .refreshable {
             viewModel.loadAllData()
         }
+    }
+}
+
+// MARK: - Present Location Configuration Card (Home Screen)
+struct PresentLocationHomeCard: View {
+    @ObservedObject var viewModel: UserDashboardViewModel
+    @ObservedObject private var geo = GeolocationService.shared
+    @ObservedObject private var appMode = AppModeManager.shared
+
+    private var isManualPinShown: Bool {
+        !appMode.isRealWorldMode && geo.userSelectedCoordinate != nil
+    }
+    
+    private var displayedCoordinateText: String {
+        if !appMode.isRealWorldMode, let selected = geo.userSelectedCoordinate {
+            return GeolocationService.formatCoordinate(selected)
+        }
+        if let gps = geo.currentCoordinate {
+            return GeolocationService.formatCoordinate(gps)
+        }
+        return appMode.isRealWorldMode ? "Acquiring live GPS…" : "Tap to set location"
+    }
+    
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(isManualPinShown
+                          ? Color(red: 255/255, green: 237/255, blue: 226/255)
+                          : Color(red: 239/255, green: 246/255, blue: 255/255))
+                    .frame(width: 42, height: 42)
+                Image(systemName: isManualPinShown ? "mappin.and.ellipse" : "location.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(isManualPinShown
+                                     ? Color(red: 255/255, green: 107/255, blue: 0/255)
+                                     : Color.blue)
+            }
+            
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("Present Location")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(Color(red: 24/255, green: 28/255, blue: 36/255))
+                    
+                    Text(isManualPinShown ? "Selected" : "Live GPS")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(isManualPinShown
+                                         ? Color(red: 255/255, green: 107/255, blue: 0/255)
+                                         : Color(red: 16/255, green: 185/255, blue: 129/255))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (isManualPinShown
+                             ? Color(red: 255/255, green: 107/255, blue: 0/255)
+                             : Color(red: 16/255, green: 185/255, blue: 129/255)).opacity(0.14)
+                        )
+                        .cornerRadius(6)
+                }
+                
+                Text(displayedCoordinateText)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color(white: 0.45))
+                    .lineLimit(1)
+            }
+            
+            Spacer()
+            
+            // Manual location controls are available ONLY in Demo Mode; Real-World Mode uses pure Live GPS
+            if !appMode.isRealWorldMode {
+                HStack(spacing: 6) {
+                    if geo.userSelectedCoordinate != nil {
+                        Button(action: {
+                            GeolocationService.shared.setUserSelectedLocation(nil, for: viewModel.uid)
+                        }) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.secondary)
+                                .frame(width: 32, height: 32)
+                                .background(Color(white: 0.94))
+                                .cornerRadius(9)
+                        }
+                    }
+                    
+                    Button(action: {
+                        viewModel.showLocationPickerSheet = true
+                    }) {
+                        Text(geo.userSelectedCoordinate != nil ? "Change" : "Set Location")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.blue)
+                            .cornerRadius(9)
+                    }
+                }
+            } else {
+                Text("Auto GPS")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(Color(red: 16/255, green: 185/255, blue: 129/255))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(red: 16/255, green: 185/255, blue: 129/255).opacity(0.12))
+                    .cornerRadius(8)
+            }
+        }
+        .padding(12)
+        .background(Color.white)
+        .cornerRadius(16)
+        .shadow(color: Color.black.opacity(0.04), radius: 6, y: 2)
     }
 }
 
@@ -1016,7 +1155,7 @@ struct UserGuardianScreen: View {
     @State private var isErrorAlert = false
     
     let relationships = ["Parent", "Father", "Mother", "Spouse", "Sibling", "Brother", "Sister", "Child", "Friend", "Guardian"]
-    
+       
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {

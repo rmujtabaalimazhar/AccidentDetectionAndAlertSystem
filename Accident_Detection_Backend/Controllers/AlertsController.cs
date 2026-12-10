@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Accident_Detection_Backend.Models;
+using Accident_Detection_Backend.Services;
 
 namespace Accident_Detection_Backend.Controllers
 {
@@ -52,6 +53,9 @@ namespace Accident_Detection_Backend.Controllers
                                 userUids.Contains(a.Accident.Car.Uid.ToLower()))
                     .OrderByDescending(a => a.Time)
                     .ToListAsync();
+
+                // Exclude Normal or Low severity incidents: guardians are not notified for minor/normal incidents
+                alerts = alerts.Where(a => !SeverityHelper.IsNormalOrLowSeverity(a.Accident?.Severity)).ToList();
 
                 var results = alerts.Select(a =>
                 {
@@ -117,6 +121,9 @@ namespace Accident_Detection_Backend.Controllers
                     .OrderByDescending(a => a.Time)
                     .ToListAsync();
 
+                // Exclude Normal or Low severity incidents: rescue is not dispatched for minor/normal incidents
+                unreadAlerts = unreadAlerts.Where(a => !SeverityHelper.IsNormalOrLowSeverity(a.Accident?.Severity)).ToList();
+
                 var results = new List<object>();
 
                 foreach (var alert in unreadAlerts)
@@ -176,7 +183,8 @@ namespace Accident_Detection_Backend.Controllers
                                 impactForce = alert.Accident?.ImpactForce ?? 0,
                                 cabinDamage = alert.Accident?.CabinForce ?? 0,
                                 severity = alert.Accident?.Severity ?? "High",
-                                distanceKm = myDistance < double.MaxValue ? Math.Round(myDistance, 2) : 0.0
+                                distanceKm = myDistance < double.MaxValue ? Math.Round(myDistance, 2) : 0.0,
+                                rescueLocation = myRescue.Location ?? ""
                             });
                         }
                     }
@@ -204,7 +212,8 @@ namespace Accident_Detection_Backend.Controllers
                             impactForce = alert.Accident?.ImpactForce ?? 0,
                             cabinDamage = alert.Accident?.CabinForce ?? 0,
                             severity = alert.Accident?.Severity ?? "High",
-                            distanceKm = 0.0
+                            distanceKm = 0.0,
+                            rescueLocation = myRescue.Location ?? ""
                         });
                     }
                 }
@@ -263,6 +272,7 @@ namespace Accident_Detection_Backend.Controllers
         }
 
         // ================= GEOLOCATION HELPERS =================
+        //haversine formula
         private static double CalculateDistanceKm(double lat1, double lon1, double lat2, double lon2)
         {
             double r = 6371.0; // Earth radius in km

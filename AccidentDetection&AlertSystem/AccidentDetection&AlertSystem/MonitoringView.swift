@@ -23,6 +23,8 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         var steeringSide: String? = nil
         var lastEvent: String
         var status: String   // "ACCIDENT" or "SAFE"
+        var isRealWorldMode: Bool = false
+        var deltaVKmh: Double? = nil
     }
     
     let API = AppConfig.apiBaseURL
@@ -82,6 +84,41 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     @Published var shakeLevel: Double = 0
     @Published var debugStatus: String = "Warming up…"
     
+    // =========================================================================
+    // DUAL-MODE SWITCH: DEMO (1:10 TRACK) VS. REAL-WORLD (ACTUAL FULL-SIZE CAR)
+    // =========================================================================
+    @Published var isRealWorldMode: Bool = false
+    @Published var liveFusedSpeedMs: Double = 0.0
+    @Published var liveFusedSpeedKmh: Double = 0.0
+    @Published var liveGpsSpeedKmh: Double = 0.0
+    @Published var gpsHorizontalAccuracyMeters: Double = -1.0
+    @Published var lastDeltaVKmh: Double? = nil
+    @Published var lastResultWasRealWorldMode: Bool = false
+
+    struct SpeedSample {
+        let timestamp: Date
+        let speedMs: Double
+        let gpsSpeedMs: Double
+    }
+    private var recentSpeedSamples: [SpeedSample] = []
+    private var fusedSpeedMs: Double = 0.0
+    private var lastGpsSpeedMs: Double = 0.0
+    private var lastGpsLocationForSpeed: CLLocation? = nil
+    private var lastGpsTickTime: Date? = nil
+    private var lastImuSpeedIntegrationTime: Date? = nil
+    private var lastSpeedSampleRecordedTime: Date = .distantPast
+    private var lowSpeedStartTime: Date? = nil
+
+    // Impact-moment speed freeze (T=0) for exact preImpactSpeedMs and crash Δv
+    private var speedFrozenAtImpact: Bool = false
+    private var frozenPreImpactSpeedMs: Double? = nil
+    private var crashDeltaVAccumulatorMs: Double = 0.0
+    private var speedFreezeReleaseTime: Date = .distantPast
+
+    var modeTag: String {
+        return isRealWorldMode ? "[REAL-WORLD]" : "[DEMO 1:10]"
+    }
+
     // =========================================================================
     // DUAL-SCENARIO MODE (STATIONARY MODE VS. ACTIVE DRIVING / RUNNING MODE)
     // =========================================================================
@@ -148,6 +185,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     
     // 3. Dynamic Motion Settlement & Posture Tracking Variables (Phase 2 & Standalone)
     private var phase2_peak_acc: Double = 0.0
+    private var phase2_peak_dyn_g: Double = 0.0
     private var phase2_peak_ax: Double = 0.0
     private var phase2_peak_ay: Double = 0.0
     private var phase2_peak_az: Double = 0.0
@@ -190,21 +228,109 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     let EDGE_CASE_DEBOUNCE_MS: TimeInterval = 1500.0 // 1.5s debounce for driving edge cases
     
     var currentLocation: CLLocationCoordinate2D?
+    var uid: String = ""
+    private var modeCancellable: AnyCancellable?
+
+    /// Manual location pins are ONLY honored in Demo Mode; Real-World Mode always uses live GPS.
+    var isEffectiveManualLocationActive: Bool {
+        return !isRealWorldMode && isManualLocationActive && confirmedManualCoordinate != nil
+    }
     
     override init() {
         super.init()
-        if let savedStat = UserDefaults.standard.value(forKey: "custom_stationary_threshold_g") as? Double, savedStat >= 0.2 {
-            self.stationaryThresholdG = savedStat
-            self.stationaryThresholdInput = String(format: "%.1f", savedStat)
-        }
-        if let savedMov = UserDefaults.standard.value(forKey: "custom_moving_threshold_g") as? Double, savedMov >= 0.2 {
-            self.movingThresholdG = savedMov
-            self.movingThresholdInput = String(format: "%.1f", savedMov)
-        }
+        self.isRealWorldMode = AppModeManager.shared.isRealWorldMode
+        loadThresholdsForCurrentMode()
+        syncPreselectedUserLocation()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         locationManager.requestWhenInUseAuthorization()
         locationManager.startUpdatingLocation()
+
+        modeCancellable = AppModeManager.shared.$isRealWorldMode
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] newMode in
+                guard let self = self, self.isRealWorldMode != newMode else { return }
+                self.setRealWorldMode(newMode)
+            }
+    }
+
+    func loadThresholdsForCurrentMode() {
+        let statKey = isRealWorldMode ? "realworld_stationary_threshold_g" : "custom_stationary_threshold_g"
+        let movKey = isRealWorldMode ? "realworld_moving_threshold_g" : "custom_moving_threshold_g"
+        let defaultStat = isRealWorldMode ? 3.5 : 2.5
+        let defaultMov = isRealWorldMode ? 3.0 : 1.5
+
+        if let savedStat = UserDefaults.standard.value(forKey: statKey) as? Double, savedStat >= 0.2 {
+            self.stationaryThresholdG = savedStat
+        } else {
+            self.stationaryThresholdG = defaultStat
+        }
+        self.stationaryThresholdInput = String(format: "%.1f", self.stationaryThresholdG)
+
+        if let savedMov = UserDefaults.standard.value(forKey: movKey) as? Double, savedMov >= 0.2 {
+            self.movingThresholdG = savedMov
+        } else {
+            self.movingThresholdG = defaultMov
+        }
+        self.movingThresholdInput = String(format: "%.1f", self.movingThresholdG)
+    }
+
+    func setRealWorldMode(_ enabled: Bool) {
+        isRealWorldMode = enabled
+        if AppModeManager.shared.isRealWorldMode != enabled {
+            AppModeManager.shared.isRealWorldMode = enabled
+        }
+
+        // Stop any running demo track timer cleanly on mode switch
+        trackRunTimer?.invalidate()
+        trackRunTimer = nil
+        isTrackRunActive = false
+        isDrivingMode = false
+        lowSpeedStartTime = nil
+        speedFrozenAtImpact = false
+        frozenPreImpactSpeedMs = nil
+        crashDeltaVAccumulatorMs = 0.0
+
+        loadThresholdsForCurrentMode()
+
+        if enabled {
+            liveRealWorldSpeedKmh = liveFusedSpeedKmh
+            // Real-World Mode: disable manual location override and snap to live GPS
+            isManualLocationActive = false
+            confirmedManualCoordinate = nil
+            if let raw = locationManager.location?.coordinate ?? GeolocationService.shared.currentCoordinate {
+                currentLocation = raw
+                latitude = raw.latitude
+                longitude = raw.longitude
+            }
+        } else {
+            liveRealWorldSpeedKmh = 0.0
+            syncPreselectedUserLocation()
+        }
+
+        logStateTransition(String(format: "🔁 %@ Mode switched -> Parked=%.1fG, Moving=%.1fG", modeTag, stationaryThresholdG, movingThresholdG))
+        debugStatus = String(format: "%@ Active | Parked=%.1fG, Moving=%.1fG", modeTag, stationaryThresholdG, movingThresholdG)
+    }
+    
+    func syncPreselectedUserLocation() {
+        if isRealWorldMode {
+            isManualLocationActive = false
+            confirmedManualCoordinate = nil
+            if let raw = locationManager.location?.coordinate ?? GeolocationService.shared.currentCoordinate {
+                currentLocation = raw
+                latitude = raw.latitude
+                longitude = raw.longitude
+            }
+            return
+        }
+        if let preselected = GeolocationService.shared.userSelectedCoordinate {
+            isManualLocationActive = true
+            confirmedManualCoordinate = preselected
+            currentLocation = preselected
+            latitude = preselected.latitude
+            longitude = preselected.longitude
+        }
     }
     
     func normalizeImpact(_ side: String?) -> String {
@@ -222,10 +348,118 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         return "NONE"
     }
     
+    private func haversineDistanceMeters(from c1: CLLocationCoordinate2D, to c2: CLLocationCoordinate2D) -> Double {
+        let R = 6371000.0
+        let dLat = (c2.latitude - c1.latitude) * .pi / 180.0
+        let dLon = (c2.longitude - c1.longitude) * .pi / 180.0
+        let lat1 = c1.latitude * .pi / 180.0
+        let lat2 = c2.latitude * .pi / 180.0
+        let a = sin(dLat / 2.0) * sin(dLat / 2.0) + cos(lat1) * cos(lat2) * sin(dLon / 2.0) * sin(dLon / 2.0)
+        let c = 2.0 * atan2(sqrt(a), sqrt(max(0.0, 1.0 - a)))
+        return R * c
+    }
+
+    private func updateAutoDrivingStateIfRealWorld(now: Date) {
+        guard isRealWorldMode else { return }
+        let speedKmh = fusedSpeedMs * 3.6
+        if speedKmh >= 8.0 {
+            lowSpeedStartTime = nil
+            if !isDrivingMode {
+                DispatchQueue.main.async {
+                    self.isDrivingMode = true
+                }
+                logStateTransition(String(format: "🚗 %@ Auto Driving Status -> DRIVING (%.1f km/h >= 8 km/h)", modeTag, speedKmh))
+            }
+        } else if speedKmh < 3.0 {
+            if isDrivingMode {
+                if lowSpeedStartTime == nil {
+                    lowSpeedStartTime = now
+                } else if now.timeIntervalSince(lowSpeedStartTime!) >= 5.0 {
+                    lowSpeedStartTime = nil
+                    DispatchQueue.main.async {
+                        self.isDrivingMode = false
+                    }
+                    logStateTransition(String(format: "🅿️ %@ Auto Driving Status -> PARKED (< 3 km/h for >= 5s)", modeTag))
+                }
+            }
+        } else {
+            lowSpeedStartTime = nil
+        }
+    }
+
+    private func processGpsSpeedUpdate(from loc: CLLocation) {
+        let now = Date()
+        let accuracy = loc.horizontalAccuracy
+
+        DispatchQueue.main.async {
+            self.gpsHorizontalAccuracyMeters = accuracy
+        }
+
+        // Ignore invalid/unusable GPS accuracy
+        guard accuracy >= 0 && accuracy <= 65.0 else { return }
+
+        var resolvedGpsSpeedMs: Double? = nil
+        if loc.speed >= 0 {
+            resolvedGpsSpeedMs = loc.speed
+        } else if let prev = lastGpsLocationForSpeed {
+            let dt = loc.timestamp.timeIntervalSince(prev.timestamp)
+            if dt > 0.2 && dt < 15.0 {
+                let dist = haversineDistanceMeters(from: prev.coordinate, to: loc.coordinate)
+                // Suppress static GPS jitter smaller than half horizontal accuracy
+                if dist < max(3.0, accuracy * 0.5) {
+                    resolvedGpsSpeedMs = 0.0
+                } else {
+                    resolvedGpsSpeedMs = dist / dt
+                }
+            }
+        }
+
+        lastGpsLocationForSpeed = loc
+
+        guard let gpsSpeed = resolvedGpsSpeedMs else { return }
+        let cleanGpsSpeedMs = max(0.0, gpsSpeed)
+
+        // Freeze GPS blending during impact window (T=0 through settlement) so pre-impact speed & Δv stay exact
+        if speedFrozenAtImpact { return }
+
+        lastGpsSpeedMs = cleanGpsSpeedMs
+        lastGpsTickTime = now
+
+        // Complementary GPS + IMU blend (0.85 GPS + 0.15 IMU) to eliminate integration drift
+        fusedSpeedMs = 0.85 * cleanGpsSpeedMs + 0.15 * fusedSpeedMs
+
+        // Zero-Velocity Update (ZUPT) when GPS < 0.8 m/s and IMU is still
+        if cleanGpsSpeedMs < 0.8 && shakeLevel < 0.06 {
+            fusedSpeedMs = 0.0
+        }
+
+        recentSpeedSamples.append(SpeedSample(timestamp: now, speedMs: fusedSpeedMs, gpsSpeedMs: cleanGpsSpeedMs))
+        recentSpeedSamples.removeAll { now.timeIntervalSince($0.timestamp) > 5.0 }
+
+        let updatedFusedMs = fusedSpeedMs
+        let updatedFusedKmh = updatedFusedMs * 3.6
+        let updatedGpsKmh = cleanGpsSpeedMs * 3.6
+
+        DispatchQueue.main.async {
+            self.liveGpsSpeedKmh = updatedGpsKmh
+            self.liveFusedSpeedMs = updatedFusedMs
+            self.liveFusedSpeedKmh = updatedFusedKmh
+            if self.isRealWorldMode {
+                self.liveRealWorldSpeedKmh = updatedFusedKmh
+            }
+        }
+
+        updateAutoDrivingStateIfRealWorld(now: now)
+    }
+
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         if let loc = locations.last {
-            // Prevent automatic GPS updates from immediately overwriting a confirmed manual location!
-            if isManualLocationActive, let manual = confirmedManualCoordinate {
+            // ALWAYS extract GPS speed, accuracy, and timestamp FIRST for Real-World speedometer/fusion,
+            // even when a manual location pin is active.
+            processGpsSpeedUpdate(from: loc)
+
+            // Prevent automatic GPS updates from overwriting a confirmed manual location coordinate (Demo Mode only)
+            if isEffectiveManualLocationActive, let manual = confirmedManualCoordinate {
                 currentLocation = manual
                 DispatchQueue.main.async {
                     self.latitude = manual.latitude
@@ -251,7 +485,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         
         // Immediate broadcast if coordinates available
         if let coords = currentLocation {
-            if isManualLocationActive {
+            if isEffectiveManualLocationActive {
                 sendConfirmedManualLocationUpdate(accidentId: accidentId, coords: coords)
             } else {
                 sendLiveLocationUpdate(accidentId: accidentId, coords: coords)
@@ -267,8 +501,8 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     
     func broadcastCurrentLocationIfNeeded(newLocation: CLLocation? = nil) {
         guard let accidentId = activeAccidentId, isLiveTrackingActive else { return }
-        // Prevent automatic GPS updates from overwriting manual location
-        if isManualLocationActive { return }
+        // Prevent automatic GPS updates from overwriting manual location (Demo Mode only)
+        if isEffectiveManualLocationActive { return }
         guard let coord = currentLocation else { return }
         
         let now = Date()
@@ -342,7 +576,7 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                     
                     DispatchQueue.main.async {
                         self.activeAccidentId = accId
-                        if isManual && (lat != 0.0 || lon != 0.0) {
+                        if !self.isRealWorldMode && isManual && (lat != 0.0 || lon != 0.0) && !self.isManualLocationActive && GeolocationService.shared.userSelectedCoordinate == nil {
                             self.isManualLocationActive = true
                             self.confirmedManualCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                         }
@@ -357,8 +591,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         }.resume()
     }
     
-    // ================= MANUAL LOCATION OVERRIDE METHODS =================
+    // ================= MANUAL LOCATION OVERRIDE METHODS (DEMO MODE ONLY) =================
     func applyConfirmedManualLocation(_ coord: CLLocationCoordinate2D) {
+        guard !isRealWorldMode else { return }
         if originalAccidentCoordinate == nil {
             originalAccidentCoordinate = currentLocation ?? CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
         }
@@ -367,6 +602,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         currentLocation = coord
         latitude = coord.latitude
         longitude = coord.longitude
+        if !uid.isEmpty {
+            GeolocationService.shared.setUserSelectedLocation(coord, for: uid)
+        }
         
         // If an active accident is currently tracking, immediately synchronize with backend
         if let accId = activeAccidentId {
@@ -377,6 +615,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
     func resetToLiveGPS() {
         isManualLocationActive = false
         confirmedManualCoordinate = nil
+        if !uid.isEmpty {
+            GeolocationService.shared.setUserSelectedLocation(nil, for: uid)
+        }
         
         if let raw = locationManager.location?.coordinate {
             currentLocation = raw
@@ -497,10 +738,12 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         }
         
         if updated {
-            UserDefaults.standard.set(self.stationaryThresholdG, forKey: "custom_stationary_threshold_g")
-            UserDefaults.standard.set(self.movingThresholdG, forKey: "custom_moving_threshold_g")
-            logStateTransition(String(format: "⚙️ [THRESHOLD UPDATED] Stationary = %.1fG, Moving = %.1fG", self.stationaryThresholdG, self.movingThresholdG))
-            self.debugStatus = String(format: "⚙️ Thresholds: Parked=%.1fG, Moving=%.1fG", self.stationaryThresholdG, self.movingThresholdG)
+            let statKey = self.isRealWorldMode ? "realworld_stationary_threshold_g" : "custom_stationary_threshold_g"
+            let movKey = self.isRealWorldMode ? "realworld_moving_threshold_g" : "custom_moving_threshold_g"
+            UserDefaults.standard.set(self.stationaryThresholdG, forKey: statKey)
+            UserDefaults.standard.set(self.movingThresholdG, forKey: movKey)
+            logStateTransition(String(format: "⚙️ %@ [THRESHOLD UPDATED] Stationary = %.1fG, Moving = %.1fG", self.modeTag, self.stationaryThresholdG, self.movingThresholdG))
+            self.debugStatus = String(format: "%@ ⚙️ Thresholds: Parked=%.1fG, Moving=%.1fG", self.modeTag, self.stationaryThresholdG, self.movingThresholdG)
             withAnimation {
                 self.showThresholdSavedMessage = true
             }
@@ -701,7 +944,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         elapsedTimeSeconds: Double? = nil,
         trackDistanceMeters: Double? = nil,
         isDrivingMode: Bool? = nil,
-        isManualHardBrake: Bool = false
+        isManualHardBrake: Bool = false,
+        realSpeedMs: Double? = nil,
+        deltaVMs: Double? = nil
     ) {
         let effectiveCarId = carId > 0 ? carId : 1
         
@@ -711,19 +956,20 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         
         let isRollover = detectedSide.lowercased().contains("rollover")
         let isFall = !isRollover && (isPhoneFall || detectedSide.lowercased().contains("fall") || detectedSide.lowercased().contains("drop"))
-        let isDrivingEdgeCase = !isRollover && !isFall && (isManualHardBrake || detectedSide.contains("Bump") || detectedSide.contains("Breaker") || detectedSide.contains("Braking") || detectedSide.contains("Drift") || detectedSide.contains("Cornering"))
+        let isDrivingEdgeCase = !isRollover && !isFall && (isManualHardBrake || detectedSide.contains("Bump") || detectedSide.contains("Breaker") || detectedSide.contains("Braking") || detectedSide.contains("Drift") || detectedSide.contains("Cornering") || detectedSide.contains("Door Slam"))
+        let activeModeTag = self.modeTag
         
         DispatchQueue.main.async {
             if isFall {
-                self.debugStatus = "📱 Sending Phone Fall Edge Case…"
+                self.debugStatus = "\(activeModeTag) 📱 Sending Phone Fall Edge Case…"
             } else if isManualHardBrake {
-                self.debugStatus = "🛑 Transmitting Manual Hard Brake…"
+                self.debugStatus = "\(activeModeTag) 🛑 Transmitting Manual Hard Brake…"
             } else if isDrivingEdgeCase {
-                self.debugStatus = "🛡️ Sending \(detectedSide) Edge Case…"
+                self.debugStatus = "\(activeModeTag) 🛡️ Sending \(detectedSide) Edge Case…"
             } else if isRollover {
-                self.debugStatus = "🔄 Sending Rollover Crash…"
+                self.debugStatus = "\(activeModeTag) 🔄 Sending Rollover Crash…"
             } else {
-                self.debugStatus = "📡 Sending to API…"
+                self.debugStatus = "\(activeModeTag) 📡 Sending to API…"
             }
         }
         
@@ -735,8 +981,11 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
 
         let gForce = acceleration / 9.81
         let clientSeverity = gForce > 7.0 ? "High" : (gForce > 4.0 ? "Medium" : "Low")
-        let isoFormatter = ISO8601DateFormatter()
-        let timeIso = isoFormatter.string(from: now)
+        let localFormatter = DateFormatter()
+        localFormatter.locale = Locale(identifier: "en_US_POSIX")
+        localFormatter.timeZone = TimeZone.current
+        localFormatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        let timeIso = localFormatter.string(from: now)
         
         let isNoAccident = detectedSide.contains("No Accident")
         
@@ -759,6 +1008,8 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         let effectiveTrackDistance = trackDistanceMeters ?? self.trackDistanceMeters
         let effectiveElapsed = elapsedTimeSeconds ?? (effectiveDrivingMode ? self.lastTrackElapsedTime : nil)
         let currentThresholdG = effectiveDrivingMode ? self.movingThresholdG : self.stationaryThresholdG
+        let activeRealWorldMode = self.isRealWorldMode
+        let effectiveRealSpeedMs = realSpeedMs ?? self.frozenPreImpactSpeedMs ?? self.fusedSpeedMs
         
         var body: [String: Any] = [
             "CarId": effectiveCarId,
@@ -782,19 +1033,28 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             "GyroX": gyroX,
             "GyroY": gyroY,
             "GyroZ": gyroZ,
-            "Latitude": (isManualLocationActive && confirmedManualCoordinate != nil) ? confirmedManualCoordinate!.latitude : coords.latitude,
-            "Longitude": (isManualLocationActive && confirmedManualCoordinate != nil) ? confirmedManualCoordinate!.longitude : coords.longitude,
-            "IsManualLocation": isManualLocationActive,
-            "ManualLocationSetBy": (isManualLocationActive ? "Victim (Selected Location)" : nil) as Any,
+            "Latitude": isEffectiveManualLocationActive ? confirmedManualCoordinate!.latitude : coords.latitude,
+            "Longitude": isEffectiveManualLocationActive ? confirmedManualCoordinate!.longitude : coords.longitude,
+            "IsManualLocation": isEffectiveManualLocationActive,
+            "ManualLocationSetBy": (isEffectiveManualLocationActive ? "Victim (Selected Location)" : nil) as Any,
             "Severity": isNoAccident ? "Safe (No Accident)" : ((isFall || isDrivingEdgeCase || isManualHardBrake) ? "Safe (Edge Case)" : (isRollover ? "High" : clientSeverity)),
             "Time": timeIso,
             "IsDrivingMode": effectiveDrivingMode,
             "Is_Driving_Mode": effectiveDrivingMode,
-            "IsManualHardBrake": isManualHardBrake,
-            "Is_Manual_Hard_Brake": isManualHardBrake
+            "IsManualHardBrake": activeRealWorldMode ? false : isManualHardBrake,
+            "Is_Manual_Hard_Brake": activeRealWorldMode ? false : isManualHardBrake,
+            "IsRealWorldMode": activeRealWorldMode,
+            "Is_Real_World_Mode": activeRealWorldMode
         ]
         
-        if effectiveDrivingMode, let elapsed = effectiveElapsed, elapsed > 0 {
+        if activeRealWorldMode {
+            body["RealSpeedMs"] = max(0.0, effectiveRealSpeedMs)
+            body["Real_Speed_Ms"] = max(0.0, effectiveRealSpeedMs)
+            if let dv = deltaVMs {
+                body["DeltaVMs"] = dv
+                body["Delta_V_Ms"] = dv
+            }
+        } else if effectiveDrivingMode, let elapsed = effectiveElapsed, elapsed > 0 {
             body["ElapsedTimeSeconds"] = elapsed
             body["TrackDistanceMeters"] = effectiveTrackDistance
         }
@@ -847,9 +1107,22 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                         if cabinDamage.isNaN { cabinDamage = 0 }
                         cabinDamage = max(0, min(100, cabinDamage))
 
-                        let isEdgeCase = apiStatus == "EDGE_CASE" || apiStatus == "PHONE_FALL" || accidentType.contains("Fall") || accidentType.contains("Bump") || accidentType.contains("Breaker") || accidentType.contains("Braking") || accidentType.contains("Drift")
+                        let isEdgeCase = apiStatus == "EDGE_CASE" || apiStatus == "PHONE_FALL" || accidentType.contains("Fall") || accidentType.contains("Bump") || accidentType.contains("Breaker") || accidentType.contains("Braking") || accidentType.contains("Drift") || accidentType.contains("Door Slam")
+                        let respRealWorld = json["isRealWorldMode"] as? Bool ?? activeRealWorldMode
+                        let respRealSpeedKmh = json["realWorldSpeedKmh"] as? Double
+                        let respDeltaVKmh = json["deltaVKmh"] as? Double
+                        let respTag = respRealWorld ? "[REAL-WORLD]" : "[DEMO 1:10]"
 
-                        if let trackUsed = json["isTrackCalculationUsed"] as? Bool, trackUsed {
+                        self.lastResultWasRealWorldMode = respRealWorld
+                        self.lastDeltaVKmh = respDeltaVKmh
+                        if respRealWorld {
+                            self.lastToySpeedMs = nil
+                            if let rSpeed = respRealSpeedKmh {
+                                self.lastRealWorldSpeedKmh = rSpeed
+                            }
+                        }
+
+                        if !respRealWorld, let trackUsed = json["isTrackCalculationUsed"] as? Bool, trackUsed {
                             let tSec = json["elapsedTimeSeconds"] as? Double ?? (effectiveElapsed ?? 0.0)
                             let aCalc = json["calculatedTrackAccel"] as? Double ?? 0.0
                             let toySpeed = json["toyImpactSpeedMs"] as? Double
@@ -860,23 +1133,25 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                             self.lastRealWorldSpeedKmh = realSpeedKmh
                             
                             if let rSpeed = realSpeedKmh, let tSpeed = toySpeed {
-                                self.debugStatus = String(format: "🏁 Crash: t=%.2fs | Toy=%.1fm/s | Real Speed=%.1f km/h | Force=%.0fN", tSec, tSpeed, rSpeed, impactForce)
+                                self.debugStatus = String(format: "%@ 🏁 Crash: t=%.2fs | Toy=%.1fm/s | Real Speed=%.1f km/h | Force=%.0fN", respTag, tSec, tSpeed, rSpeed, impactForce)
                             } else {
-                                self.debugStatus = String(format: "🏁 Track Run: t=%.2fs | a=%.2fm/s² (%.1fG) | Force=%.0fN", tSec, aCalc, aCalc / 9.81, impactForce)
+                                self.debugStatus = String(format: "%@ 🏁 Track Run: t=%.2fs | a=%.2fm/s² (%.1fG) | Force=%.0fN", respTag, tSec, aCalc, aCalc / 9.81, impactForce)
                             }
                         } else if apiStatus == "PHONE_FALL" || accidentType.contains("Fall") {
-                            self.debugStatus = String(format: "📱 Phone Fall Edge Case Detected! (Force=%.0fN | Vehicle Safe)", impactForce)
+                            self.debugStatus = String(format: "%@ 📱 Phone Fall Edge Case Detected! (Force=%.0fN | Vehicle Safe)", respTag, impactForce)
+                        } else if accidentType.contains("Door Slam") {
+                            self.debugStatus = String(format: "%@ 🚪 Door Slam / Minor Bump Filtered! (AIS 0 | Vehicle Safe)", respTag)
                         } else if accidentType.contains("Bump") || accidentType.contains("Breaker") {
-                            self.debugStatus = String(format: "🚧 Speed Bump Edge Case Detected! (Force=%.0fN | Vehicle Safe)", impactForce)
+                            self.debugStatus = String(format: "%@ 🚧 Speed Bump Edge Case Detected! (Force=%.0fN | Vehicle Safe)", respTag, impactForce)
                         } else if accidentType.contains("Braking") || accidentType.contains("Brake") {
-                            self.debugStatus = String(format: "🛑 Hard Braking Edge Case Detected! (Force=%.0fN | Vehicle Safe)", impactForce)
+                            self.debugStatus = String(format: "%@ 🛑 Hard Braking Edge Case Detected! (Force=%.0fN | Vehicle Safe)", respTag, impactForce)
                         } else if accidentType.contains("Drift") || accidentType.contains("Cornering") {
-                            self.debugStatus = String(format: "🔄 Drift / Cornering Edge Case! (Force=%.0fN | Vehicle Safe)", impactForce)
+                            self.debugStatus = String(format: "%@ 🔄 Drift / Cornering Edge Case! (Force=%.0fN | Vehicle Safe)", respTag, impactForce)
                         } else if isEdgeCase {
-                            self.debugStatus = String(format: "🛡️ %@ Edge Case! (Force=%.0fN | Vehicle Safe)", accidentType, impactForce)
+                            self.debugStatus = String(format: "%@ 🛡️ %@ Edge Case! (Force=%.0fN | Vehicle Safe)", respTag, accidentType, impactForce)
                         } else if apiStatus == "ACCIDENT" {
-                            // If API confirms an accident and timer was still ticking, stop it
-                            if self.isDrivingMode || self.isTrackRunActive {
+                            // If API confirms an accident in Demo Mode and timer was still ticking, stop it
+                            if !respRealWorld && (self.isDrivingMode || self.isTrackRunActive) {
                                 if let start = self.trackRunStartTime {
                                     let elapsed = Date().timeIntervalSince(start)
                                     self.lastTrackElapsedTime = elapsed
@@ -887,11 +1162,15 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                                 self.trackRunTimer?.invalidate()
                                 self.trackRunTimer = nil
                             }
-                            self.debugStatus = String(format: "🚨 %@ [%@]! Force=%.0fN Damage=%.0f%%", accidentType.uppercased(), passengerSeverity.uppercased(), impactForce, cabinDamage)
+                            if respRealWorld, let rSpeed = respRealSpeedKmh {
+                                self.debugStatus = String(format: "%@ 🚨 %@ [%@]! Speed=%.1f km/h | Force=%.0fN | Damage=%.0f%%", respTag, accidentType.uppercased(), passengerSeverity.uppercased(), rSpeed, impactForce, cabinDamage)
+                            } else {
+                                self.debugStatus = String(format: "%@ 🚨 %@ [%@]! Force=%.0fN Damage=%.0f%%", respTag, accidentType.uppercased(), passengerSeverity.uppercased(), impactForce, cabinDamage)
+                            }
                         } else if accidentType.contains("No Accident") || (apiStatus == "SAFE" && !accidentType.contains("Braking") && !isEdgeCase) {
-                            self.debugStatus = String(format: "✅ No Accident: Safe Drive Completed (Force=%.0fN | 0%% Damage)", impactForce)
+                            self.debugStatus = String(format: "%@ ✅ No Accident: Safe Drive Completed (Force=%.0fN | 0%% Damage)", respTag, impactForce)
                         } else {
-                            self.debugStatus = String(format: "✅ API OK: \(rawSide) (force=%.0fN)", impactForce)
+                            self.debugStatus = String(format: "%@ ✅ API OK: \(rawSide) (force=%.0fN)", respTag, impactForce)
                         }
 
                         self.sensorData = SensorData(
@@ -909,7 +1188,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                             occupantSummary: occupantSummary,
                             steeringSide: steeringSideRet,
                             lastEvent: serverTime,
-                            status: apiStatus
+                            status: apiStatus,
+                            isRealWorldMode: respRealWorld,
+                            deltaVKmh: respDeltaVKmh
                         )
                         
                         // Start continuous live location broadcasting only for active vehicle accidents (not phone drops)
@@ -1056,13 +1337,45 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         if isRolledPostImpact {
             // Reclassify event as primary_event + " WITH ROLLOVER"
             finalEvent = "\(currentPrimary) WITH ROLLOVER"
-            logStateTransition("🔄 [PHASE 2 RESOLVED] Reclassified event as: [\(finalEvent)] (Vehicle landed on side/roof: gx=\(String(format: "%.2f", gx)), gy=\(String(format: "%.2f", gy)), gz=\(String(format: "%.2f", gz))).")
+            logStateTransition("🔄 \(modeTag) [PHASE 2 RESOLVED] Reclassified event as: [\(finalEvent)] (Vehicle landed on side/roof: gx=\(String(format: "%.2f", gx)), gy=\(String(format: "%.2f", gy)), gz=\(String(format: "%.2f", gz))).")
         } else {
             // Retain pure primary_event, confirming upright posture
             finalEvent = currentPrimary
-            logStateTransition("🛡️ [PHASE 2 RESOLVED] Retained Pure Primary Event: [\(finalEvent)] (Upright/Normal orientation confirmed).")
+            logStateTransition("🛡️ \(modeTag) [PHASE 2 RESOLVED] Retained Pure Primary Event: [\(finalEvent)] (Upright/Normal orientation confirmed).")
+        }
+
+        // Real-World Mode speed-aware Door Slam / Curb Bump rejection while parked:
+        // If preImpactSpeed < 3 km/h and peak dynamic G < 3.5G (and NOT a rollover), reject as minor/safe (AIS 0)
+        if self.isRealWorldMode && !isRolledPostImpact {
+            let preSpeedMs = self.frozenPreImpactSpeedMs ?? self.fusedSpeedMs
+            let preSpeedKmh = preSpeedMs * 3.6
+            if preSpeedKmh < 3.0 && self.phase2_peak_dyn_g < 3.5 {
+                logStateTransition(String(format: "🚪 %@ [PARKED DOOR SLAM / MINOR BUMP FILTERED] preImpactSpeed=%.1f km/h (<3 km/h) & peakDynG=%.2fG (<3.5G). Rejecting as safe/minor.", modeTag, preSpeedKmh, self.phase2_peak_dyn_g))
+                debugStatus = String(format: "%@ 🚪 Door Slam / Curb Bump Filtered (%.2fG < 3.5G)", modeTag, self.phase2_peak_dyn_g)
+                in_phase_2 = false
+                primary_event = nil
+                impact_timestamp = nil
+                phase2_settled_start_time = nil
+                speedFrozenAtImpact = false
+                frozenPreImpactSpeedMs = nil
+                crashDeltaVAccumulatorMs = 0.0
+                return
+            }
         }
         
+        // Compute Real-World pre-impact speed & crash Δv if in Real-World Mode
+        var resolvedRealSpeedMs: Double? = nil
+        var resolvedDeltaVMs: Double? = nil
+        if self.isRealWorldMode {
+            let preSpeed = max(0.0, self.frozenPreImpactSpeedMs ?? self.fusedSpeedMs)
+            resolvedRealSpeedMs = preSpeed
+            if preSpeed > 0.5 {
+                resolvedDeltaVMs = -min(preSpeed, abs(self.crashDeltaVAccumulatorMs))
+            } else {
+                resolvedDeltaVMs = self.crashDeltaVAccumulatorMs
+            }
+        }
+
         confirmAccident(
             dynX: phase2_peak_ax,
             dynY: phase2_peak_ay,
@@ -1077,7 +1390,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             durationMs: max(totalElapsedMs, 35.0),
             isPhoneFall: false,
             freeFallMs: 0.0,
-            classifiedSide: finalEvent
+            classifiedSide: finalEvent,
+            realSpeedMs: resolvedRealSpeedMs,
+            deltaVMs: resolvedDeltaVMs
         )
         
         // Reset Phase 2 State
@@ -1085,6 +1400,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         primary_event = nil
         impact_timestamp = nil
         phase2_settled_start_time = nil
+        speedFrozenAtImpact = false
+        frozenPreImpactSpeedMs = nil
+        crashDeltaVAccumulatorMs = 0.0
     }
     
     func confirmAccident(
@@ -1102,7 +1420,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         isPhoneFall: Bool = false,
         freeFallMs: Double = 0.0,
         rotatedPast90Deg: Bool = false,
-        classifiedSide: String? = nil
+        classifiedSide: String? = nil,
+        realSpeedMs: Double? = nil,
+        deltaVMs: Double? = nil
     ) {
         let now = Date()
         if now.timeIntervalSince(lastSent) * 1000 < DEBOUNCE_MS { return }
@@ -1114,19 +1434,18 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         let detectedSide = classifiedSide ?? determineExactSide(dynX: dynX, dynY: dynY, dynZ: dynZ, gravX: gravX, gravY: gravY, gravZ: gravZ, gyroMag: gyroMagnitude, isPhoneFall: isPhoneFall, rotatedPast90Deg: rotatedPast90Deg)
         
         let isActuallyFall = isPhoneFall || detectedSide.contains("Fall") || detectedSide.contains("FALL") || detectedSide.contains("DROP")
-        let isDrivingEdgeCase = detectedSide.contains("Bump") || detectedSide.contains("Breaker") || detectedSide.contains("Braking") || detectedSide.contains("Drift") || detectedSide.contains("Cornering")
+        let isDrivingEdgeCase = detectedSide.contains("Bump") || detectedSide.contains("Breaker") || detectedSide.contains("Braking") || detectedSide.contains("Drift") || detectedSide.contains("Cornering") || detectedSide.contains("Door Slam")
         let isRealAccident = !isActuallyFall && !isDrivingEdgeCase
         
         // -------------------------------------------------------------------------
-        // CRITICAL TIMER STOP POLICY:
-        // The timer will stop after starting ONLY IF a verified accident happens!
-        // If there is no accident (phone drop, speed bump, drift, normal driving),
-        // the timer should NEVER stop on its own.
+        // CRITICAL TIMER STOP POLICY (DEMO MODE ONLY):
+        // The track timer stops ONLY IF a verified accident happens in Demo Mode.
+        // In Real-World Mode, track timer is never used; fused speed & Δv are sent instead.
         // -------------------------------------------------------------------------
-        var capturedElapsed: Double? = self.lastTrackElapsedTime
-        let wasDrivingMode = self.isDrivingMode || self.isTrackRunActive
+        var capturedElapsed: Double? = self.isRealWorldMode ? nil : self.lastTrackElapsedTime
+        let wasDrivingMode = self.isDrivingMode || (!self.isRealWorldMode && self.isTrackRunActive)
         
-        if isRealAccident && wasDrivingMode {
+        if !self.isRealWorldMode && isRealAccident && wasDrivingMode {
             if let start = self.trackRunStartTime {
                 let impactMoment = self.impact_timestamp ?? now
                 let elapsed = max(0.01, impactMoment.timeIntervalSince(start))
@@ -1138,13 +1457,13 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             self.isTrackRunActive = false
             self.trackRunTimer?.invalidate()
             self.trackRunTimer = nil
-            self.logStateTransition(String(format: " [ACCIDENT CONFIRMED - TIMER STOPPED] Track run stopped at %.3fs across %.1fm for [%@]", capturedElapsed ?? 0.0, self.trackDistanceMeters, detectedSide))
+            self.logStateTransition(String(format: " %@ [ACCIDENT CONFIRMED - TIMER STOPPED] Track run stopped at %.3fs across %.1fm for [%@]", self.modeTag, capturedElapsed ?? 0.0, self.trackDistanceMeters, detectedSide))
         }
         
         if isActuallyFall {
-            debugStatus = String(format: "📱 Phone Fall Edge Case: Acc=%.1f m/s² (FF=%.0fms)", acc, freeFallMs)
+            debugStatus = String(format: "%@ 📱 Phone Fall Edge Case: Acc=%.1f m/s² (FF=%.0fms)", modeTag, acc, freeFallMs)
         } else {
-            debugStatus = String(format: "🚨 Verified %@! Acc=%.1f m/s² (%.0fms)", detectedSide, acc, durationMs)
+            debugStatus = String(format: "%@ 🚨 Verified %@! Acc=%.1f m/s² (%.0fms)", modeTag, detectedSide, acc, durationMs)
         }
         
         let coords = currentLocation ?? CLLocationCoordinate2D(latitude: 0, longitude: 0)
@@ -1161,10 +1480,12 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             durationMs: durationMs,
             isPhoneFall: isActuallyFall,
             freeFallMs: isActuallyFall ? freeFallMs : 0.0,
-            elapsedTimeSeconds: capturedElapsed,
-            trackDistanceMeters: self.trackDistanceMeters,
+            elapsedTimeSeconds: self.isRealWorldMode ? nil : capturedElapsed,
+            trackDistanceMeters: self.isRealWorldMode ? nil : self.trackDistanceMeters,
             isDrivingMode: wasDrivingMode,
-            isManualHardBrake: false
+            isManualHardBrake: false,
+            realSpeedMs: self.isRealWorldMode ? (realSpeedMs ?? self.frozenPreImpactSpeedMs ?? self.fusedSpeedMs) : nil,
+            deltaVMs: self.isRealWorldMode ? deltaVMs : nil
         )
     }
     
@@ -1191,7 +1512,12 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         self.driftStreakStartTime = nil
         self.speedBumpFirstPeakTime = nil
         self.lastEdgeCaseSent = Date.distantPast
-        self.debugStatus = "Calibrating sensors (100 Hz)…"
+        self.lastImuSpeedIntegrationTime = nil
+        self.speedFrozenAtImpact = false
+        self.frozenPreImpactSpeedMs = nil
+        self.crashDeltaVAccumulatorMs = 0.0
+        self.lowSpeedStartTime = nil
+        self.debugStatus = "\(self.modeTag) Calibrating sensors (100 Hz)…"
         self.checkActiveAccident()
         
         logStateTransition("🚀 [SENSOR INITIALIZATION] Starting IMU at 100 Hz with Prioritized State Machine & Temporal Phase Separation.")
@@ -1227,6 +1553,57 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                 
                 // Dynamic linear acceleration magnitude (without gravity baseline)
                 let dynMagnitude = sqrt(uX*uX + uY*uY + uZ*uZ)
+
+                // =========================================================================
+                // REAL-WORLD MODE: 100 Hz IMU LONGITUDINAL SPEED INTEGRATION & AUTO DRIVING
+                // =========================================================================
+                let dt = self.lastImuSpeedIntegrationTime != nil
+                    ? min(0.05, max(0.001, now.timeIntervalSince(self.lastImuSpeedIntegrationTime!)))
+                    : 0.01
+                self.lastImuSpeedIntegrationTime = now
+
+                let isUprightPhone = abs(gY) >= abs(gZ)
+                let aLongG = isUprightPhone ? uZ : uY
+
+                if self.isRealWorldMode {
+                    if self.speedFrozenAtImpact && !self.in_phase_2 && now >= self.speedFreezeReleaseTime {
+                        self.speedFrozenAtImpact = false
+                        self.frozenPreImpactSpeedMs = nil
+                        self.crashDeltaVAccumulatorMs = 0.0
+                    }
+
+                    if self.speedFrozenAtImpact {
+                        if self.in_phase_2 {
+                            // Integrate crash longitudinal impulse Δv during impact settlement
+                            self.crashDeltaVAccumulatorMs += (aLongG * 9.81) * dt
+                        }
+                    } else {
+                        // Deadband |a_long| < 0.05G suppresses stationary accelerometer drift
+                        if abs(aLongG) >= 0.05 {
+                            self.fusedSpeedMs = max(0.0, self.fusedSpeedMs + (aLongG * 9.81) * dt)
+                        }
+
+                        // Zero-Velocity Update (ZUPT): v = 0 when GPS < 0.8 m/s (or stale) and IMU is still
+                        let gpsStale = self.lastGpsTickTime == nil || now.timeIntervalSince(self.lastGpsTickTime!) > 5.0
+                        if (self.lastGpsSpeedMs < 0.8 || gpsStale) && dynMagnitude < 0.06 {
+                            self.fusedSpeedMs = 0.0
+                        }
+
+                        // Maintain 5s rolling speed buffer (~10 Hz sampling)
+                        if now.timeIntervalSince(self.lastSpeedSampleRecordedTime) >= 0.10 {
+                            self.lastSpeedSampleRecordedTime = now
+                            self.recentSpeedSamples.append(SpeedSample(
+                                timestamp: now,
+                                speedMs: self.fusedSpeedMs,
+                                gpsSpeedMs: self.lastGpsSpeedMs
+                            ))
+                            self.recentSpeedSamples.removeAll { now.timeIntervalSince($0.timestamp) > 5.0 }
+                        }
+
+                        // Automatic Parked vs Driving state (>= 8 km/h -> Driving; < 3 km/h for >= 5s -> Parked)
+                        self.updateAutoDrivingStateIfRealWorld(now: now)
+                    }
+                }
                 
                 // Update Published state for live UI view (throttled to ~15 Hz to keep ScrollView silky smooth)
                 if now.timeIntervalSince(self.lastUIUpdateTime) >= 0.066 {
@@ -1238,10 +1615,20 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                     self.gyroY = rY
                     self.gyroZ = rZ
                     self.shakeLevel = dynMagnitude
+
+                    if self.isRealWorldMode {
+                        self.liveFusedSpeedMs = self.fusedSpeedMs
+                        self.liveFusedSpeedKmh = self.fusedSpeedMs * 3.6
+                        self.liveRealWorldSpeedKmh = self.fusedSpeedMs * 3.6
+                    }
                     
                     // Normal monitoring status update (when no event is actively pending)
                     if !self.in_phase_2 && !self.is_freefall_locked && now.timeIntervalSince(self.lastSent) * 1000.0 > self.DEBOUNCE_MS {
-                        self.debugStatus = String(format: "Monitoring (100 Hz): |a_total|=%.2fg (dyn=%.2fg)", totalMagG, dynMagnitude)
+                        if self.isRealWorldMode {
+                            self.debugStatus = String(format: "%@ Monitoring (100 Hz): %.1f km/h | |a_total|=%.2fg (dyn=%.2fg)", self.modeTag, self.fusedSpeedMs * 3.6, totalMagG, dynMagnitude)
+                        } else {
+                            self.debugStatus = String(format: "%@ Monitoring (100 Hz): |a_total|=%.2fg (dyn=%.2fg)", self.modeTag, totalMagG, dynMagnitude)
+                        }
                     }
                 }
                 
@@ -1408,6 +1795,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                     if currentLinearAcc > self.phase2_peak_acc {
                         self.phase2_peak_acc = currentLinearAcc
                     }
+                    if dynMagnitude > self.phase2_peak_dyn_g {
+                        self.phase2_peak_dyn_g = dynMagnitude
+                    }
                     
                     // Monitor gyroscope magnitude ||w|| post-impact: check if physical motion has settled (< 30 deg/s)
                     let isSettled = gyroMagDegS < self.PHASE2_SETTLED_GYRO_DEG_S
@@ -1488,19 +1878,32 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                     // Compute horizontal vector angle: theta = atan2(a_y, a_x)
                     // Ignore gyro orientation angles and resting tilt (a_z) at this exact millisecond!
                     let (classifiedDirection, thetaDeg) = self.classifyImpactDirection(ax: uX, ay: uY, az: uZ, gx: gX, gy: gY, gz: gZ)
+
+                    // Freeze GPS speed blending at T=0 in Real-World Mode so preImpactSpeedMs & Δv stay exact
+                    if self.isRealWorldMode {
+                        self.speedFrozenAtImpact = true
+                        self.speedFreezeReleaseTime = now.addingTimeInterval(2.5)
+                        let preWindow = self.recentSpeedSamples.filter { sample in
+                            let age = now.timeIntervalSince(sample.timestamp)
+                            return age >= 0.1 && age <= 1.5
+                        }
+                        self.frozenPreImpactSpeedMs = preWindow.map { $0.speedMs }.max() ?? self.fusedSpeedMs
+                        self.crashDeltaVAccumulatorMs = 0.0
+                    }
                     
                     self.primary_event = classifiedDirection
                     self.impact_timestamp = now
                     self.in_phase_2 = true
                     self.phase2_peak_acc = totalMagG * 9.81
+                    self.phase2_peak_dyn_g = dynMagnitude
                     self.phase2_peak_ax = uX
                     self.phase2_peak_ay = uY
                     self.phase2_peak_az = uZ
                     self.phase2_settled_start_time = nil
                     
-                    self.logStateTransition("💥 [PHASE 1: IMPACT DIRECTION CLASSIFIED] Primary Event: [\(classifiedDirection)] | theta = \(String(format: "%.1f", thetaDeg))° | |a_total| = \(String(format: "%.2f", totalMagG))g | ||w|| = \(String(format: "%.1f", gyroMagDegS)) deg/s. Transitioning into Phase 2 Dynamic Settlement & Rollover Verification.")
+                    self.logStateTransition("💥 \(self.modeTag) [PHASE 1: IMPACT DIRECTION CLASSIFIED] Primary Event: [\(classifiedDirection)] | theta = \(String(format: "%.1f", thetaDeg))° | |a_total| = \(String(format: "%.2f", totalMagG))g | ||w|| = \(String(format: "%.1f", gyroMagDegS)) deg/s. Transitioning into Phase 2 Dynamic Settlement & Rollover Verification.")
                     
-                    self.debugStatus = "💥 Phase 1: \(classifiedDirection) (Settling motion…)"
+                    self.debugStatus = "\(self.modeTag) 💥 Phase 1: \(classifiedDirection) (Settling motion…)"
                     return
                 }
                 
@@ -1618,9 +2021,8 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                 if !self.in_phase_2 && !self.is_freefall_locked && dynMagnitude < 2.5 && totalGyroRadS < 50.0 {
                     
                     // 3A. HARD BRAKING:
-                    // Requires integrated longitudinal deceleration window (Sum(a_user_y * dt) >= 2.5 m/s)
-                    // AND lateral force |a_user_x| < 0.6G
-                    // AND total gyro ||gyro|| < 1.5 rad/s (prevents trigger when holding/tilting phone).
+                    // Demo Mode: integrated longitudinal deceleration window (Sum(a_user_y * dt) >= 2.5 m/s) with |ax| < 0.6G & ||gyro|| < 1.5 rad/s.
+                    // Real-World Mode: also confirmed when a_long < 1.2G coincides with GPS speed dropping (Δv <= -10 km/h) without violent gyro.
                     let isUprightForBrake = abs(gY) >= abs(gZ)
                     let longDecel = isUprightForBrake ? uZ : uY
                     self.hardBrakingWindow.append((timestamp: now, ay: longDecel))
@@ -1629,18 +2031,37 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                     let integratedDecel = self.hardBrakingWindow.reduce(0.0) { sum, item in
                         sum + abs(item.ay) * 9.81 * 0.01
                     }
+
+                    var realWorldSpeedDropMs: Double? = nil
+                    var realWorldPreBrakeSpeedMs: Double? = nil
+                    var isRealWorldSpeedDropBrake = false
+                    if self.isRealWorldMode {
+                        let olderSamples = self.recentSpeedSamples.filter { sample in
+                            let age = now.timeIntervalSince(sample.timestamp)
+                            return age >= 0.8 && age <= 3.5
+                        }
+                        if let peakPreBrakeSpeed = olderSamples.map({ $0.speedMs }).max() {
+                            let deltaV = self.fusedSpeedMs - peakPreBrakeSpeed
+                            let deltaVKmh = deltaV * 3.6
+                            if abs(longDecel) < 1.2 && deltaVKmh <= -10.0 && totalGyroRadS < 1.5 {
+                                isRealWorldSpeedDropBrake = true
+                                realWorldSpeedDropMs = deltaV
+                                realWorldPreBrakeSpeedMs = peakPreBrakeSpeed
+                            }
+                        }
+                    }
                     
-                    let isHardBraking = integratedDecel >= 2.5 && abs(uX) < 0.6 && totalGyroRadS < 1.5
+                    let isHardBraking = isRealWorldSpeedDropBrake || (integratedDecel >= 2.5 && abs(uX) < 0.6 && totalGyroRadS < 1.5)
                     if isHardBraking {
                         self.lastHardBrakingTimestamp = now
                     }
                     if isHardBraking && now.timeIntervalSince(self.lastEdgeCaseSent) * 1000.0 >= self.EDGE_CASE_DEBOUNCE_MS {
                         self.lastEdgeCaseSent = now
-                        self.logStateTransition(String(format: "🛑 [TIER 3: HARD BRAKING] Integrated decel = %.2f m/s >= 2.5 m/s, lateral |ax| = %.2fg < 0.6g, gyro = %.2f rad/s < 1.5 rad/s.", integratedDecel, abs(uX), totalGyroRadS))
-                        self.debugStatus = String(format: "🛑 Hard Braking Edge Case (int=%.1fm/s)", integratedDecel)
+                        self.logStateTransition(String(format: "🛑 %@ [TIER 3: HARD BRAKING] Integrated decel = %.2f m/s, Δv = %.1f km/h, lateral |ax| = %.2fg, gyro = %.2f rad/s.", self.modeTag, integratedDecel, (realWorldSpeedDropMs ?? 0.0) * 3.6, abs(uX), totalGyroRadS))
+                        self.debugStatus = String(format: "%@ 🛑 Hard Braking Edge Case (int=%.1fm/s)", self.modeTag, integratedDecel)
                         let coords = self.currentLocation ?? CLLocationCoordinate2D(latitude: 0, longitude: 0)
                         self.sendImpact(
-                            acceleration: max(abs(uY) * 9.81, 9.81),
+                            acceleration: max(abs(longDecel) * 9.81, 9.81),
                             coords: coords,
                             detectedSide: "Hard Braking",
                             dynX: uX,
@@ -1650,7 +2071,9 @@ class MonitoringViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
                             gravY: gY,
                             gravZ: gZ,
                             durationMs: 250.0,
-                            isPhoneFall: false
+                            isPhoneFall: false,
+                            realSpeedMs: self.isRealWorldMode ? (realWorldPreBrakeSpeedMs ?? self.fusedSpeedMs) : nil,
+                            deltaVMs: self.isRealWorldMode ? (realWorldSpeedDropMs ?? -(integratedDecel)) : nil
                         )
                         self.hardBrakingWindow.removeAll()
                         return
@@ -1874,196 +2297,283 @@ struct MonitoringScreen: View {
                 }.padding(.bottom, 6)
                 
                 // =========================================================================
-                // TOP DASHBOARD CONTROLS: DUAL-SCENARIO MODE (STATIONARY VS DRIVING)
+                // TOP DASHBOARD CONTROLS: DUAL-MODE SWITCH (DEMO 1:10 VS REAL-WORLD CAR)
                 // =========================================================================
                 VStack(spacing: 10) {
-                    // Scenario Mode Status Header & Running Timer Badge
-                    HStack {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(viewModel.isDrivingMode ? Color.green : Color.blue)
-                                .frame(width: 10, height: 10)
-                            Text(viewModel.isDrivingMode ? "ACTIVE DRIVING MODE" : "STATIONARY / PARKED MODE")
-                                .font(.system(size: 12, weight: .heavy))
-                                .foregroundColor(viewModel.isDrivingMode ? .green : .blue)
+                    // Segmented Operating Mode Toggle (persisted in UserDefaults)
+                    Picker("Operating Mode", selection: Binding(
+                        get: { viewModel.isRealWorldMode },
+                        set: { newVal in viewModel.setRealWorldMode(newVal) }
+                    )) {
+                        Text("Demo (1:10 Track)").tag(false)
+                        Text("Real-World (Actual Car)").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if viewModel.isRealWorldMode {
+                        // =================================================================
+                        // REAL-WORLD MODE PANEL: LIVE SPEEDOMETER, GPS ACCURACY & AUTO STATE
+                        // =================================================================
+                        HStack {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(viewModel.isDrivingMode ? Color.green : Color.blue)
+                                    .frame(width: 10, height: 10)
+                                Text(viewModel.isDrivingMode ? "AUTO: DRIVING" : "AUTO: PARKED")
+                                    .font(.system(size: 12, weight: .heavy))
+                                    .foregroundColor(viewModel.isDrivingMode ? .green : .blue)
+                            }
+
+                            Spacer()
+
+                            // GPS Accuracy Badge
+                            let acc = viewModel.gpsHorizontalAccuracyMeters
+                            let accColor: Color = acc < 0 ? .gray : (acc <= 10.0 ? .green : (acc <= 30.0 ? .orange : .red))
+                            HStack(spacing: 4) {
+                                Image(systemName: "antenna.radiowaves.left.and.right")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(acc >= 0 ? String(format: "GPS ±%.0fm", acc) : "GPS Waiting…")
+                                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                            }
+                            .foregroundColor(accColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(accColor.opacity(0.12))
+                            .cornerRadius(6)
                         }
-                        
-                        Spacer()
-                        
-                        if viewModel.isDrivingMode {
-                            HStack(spacing: 5) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "timer")
-                                        .font(.system(size: 11, weight: .bold))
-                                    Text(viewModel.liveTrackElapsedString)
-                                        .font(.system(size: 13, weight: .heavy, design: .monospaced))
+
+                        // Live Speedometer (GPS + IMU 100 Hz Fused)
+                        HStack(spacing: 14) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("LIVE SPEEDOMETER")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.secondary)
+                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                    Text(String(format: "%.1f", viewModel.liveFusedSpeedKmh))
+                                        .font(.system(size: 32, weight: .heavy, design: .monospaced))
+                                        .foregroundColor(viewModel.isDrivingMode ? .green : .primary)
+                                    Text("km/h")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundColor(.secondary)
                                 }
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.green)
-                                .cornerRadius(6)
-                                
-                                if viewModel.liveRealWorldSpeedKmh > 0 {
+                            }
+
+                            Spacer()
+
+                            VStack(alignment: .trailing, spacing: 4) {
+                                Text("1:1 Scale (Direct)")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.blue)
+                                    .cornerRadius(6)
+
+                                Text("GPS + IMU 100 Hz Fused")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(.secondary)
+
+                                Text(viewModel.isDrivingMode ? "Driving (≥8 km/h)" : "Parked (<3 km/h)")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(viewModel.isDrivingMode ? .green : .blue)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color(white: 0.96))
+                        .cornerRadius(10)
+                    } else {
+                        // =================================================================
+                        // DEMO MODE PANEL: 1:10 TOY CAR / 4M TRACK CONTROLS & FROUDE BADGE
+                        // =================================================================
+                        // Scenario Mode Status Header & Running Timer Badge
+                        HStack {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(viewModel.isDrivingMode ? Color.green : Color.blue)
+                                    .frame(width: 10, height: 10)
+                                Text(viewModel.isDrivingMode ? "ACTIVE DRIVING MODE" : "STATIONARY / PARKED MODE")
+                                    .font(.system(size: 12, weight: .heavy))
+                                    .foregroundColor(viewModel.isDrivingMode ? .green : .blue)
+                            }
+                            
+                            Spacer()
+                            
+                            if viewModel.isDrivingMode {
+                                HStack(spacing: 5) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "timer")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text(viewModel.liveTrackElapsedString)
+                                            .font(.system(size: 13, weight: .heavy, design: .monospaced))
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.green)
+                                    .cornerRadius(6)
+                                    
+                                    if viewModel.liveRealWorldSpeedKmh > 0 {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "speedometer")
+                                                .font(.system(size: 9, weight: .bold))
+                                            Text(String(format: "%.1f km/h", viewModel.liveRealWorldSpeedKmh))
+                                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                        }
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(Color.orange)
+                                        .cornerRadius(6)
+                                    }
+                                }
+                            } else if let lastSpeed = viewModel.lastRealWorldSpeedKmh {
+                                HStack(spacing: 4) {
+                                    if let lastTime = viewModel.lastTrackElapsedTime {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "flag.checkered")
+                                                .font(.system(size: 9, weight: .bold))
+                                            Text(String(format: "%.2fs", lastTime))
+                                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                        }
+                                        .foregroundColor(.blue)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 3)
+                                        .background(Color.blue.opacity(0.12))
+                                        .cornerRadius(5)
+                                    }
                                     HStack(spacing: 3) {
                                         Image(systemName: "speedometer")
                                             .font(.system(size: 9, weight: .bold))
-                                        Text(String(format: "%.1f km/h", viewModel.liveRealWorldSpeedKmh))
+                                        Text(String(format: "%.1f km/h", lastSpeed))
                                             .font(.system(size: 10, weight: .heavy, design: .monospaced))
                                     }
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .background(Color.orange)
-                                    .cornerRadius(6)
-                                }
-                            }
-                        } else if let lastSpeed = viewModel.lastRealWorldSpeedKmh {
-                            HStack(spacing: 4) {
-                                if let lastTime = viewModel.lastTrackElapsedTime {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "flag.checkered")
-                                            .font(.system(size: 9, weight: .bold))
-                                        Text(String(format: "%.2fs", lastTime))
-                                            .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                                    }
-                                    .foregroundColor(.blue)
+                                    .foregroundColor(.purple)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 3)
-                                    .background(Color.blue.opacity(0.12))
+                                    .background(Color.purple.opacity(0.12))
                                     .cornerRadius(5)
                                 }
-                                HStack(spacing: 3) {
-                                    Image(systemName: "speedometer")
-                                        .font(.system(size: 9, weight: .bold))
-                                    Text(String(format: "%.1f km/h", lastSpeed))
-                                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                            } else if let lastTime = viewModel.lastTrackElapsedTime {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "flag.checkered")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(String(format: "Last: %.3fs", lastTime))
+                                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
                                 }
-                                .foregroundColor(.purple)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 3)
-                                .background(Color.purple.opacity(0.12))
-                                .cornerRadius(5)
-                            }
-                        } else if let lastTime = viewModel.lastTrackElapsedTime {
-                            HStack(spacing: 4) {
-                                Image(systemName: "flag.checkered")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text(String(format: "Last: %.3fs", lastTime))
-                                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                            }
-                            .foregroundColor(.blue)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.blue.opacity(0.12))
-                            .cornerRadius(6)
-                        } else {
-                            Text("IMU Sensor Mode")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(.secondary)
+                                .foregroundColor(.blue)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
-                                .background(Color(white: 0.90))
+                                .background(Color.blue.opacity(0.12))
                                 .cornerRadius(6)
-                        }
-                    }
-                    
-                    // Fixed Prominent Action Buttons (Side by Side)
-                    HStack(spacing: 10) {
-                        // "Start Drive Run (4m Track)" - Green / Active
-                        Button(action: {
-                            viewModel.startDriveRun()
-                        }) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "play.circle.fill")
-                                    .font(.system(size: 16))
-                                Text(String(format: "Start Drive (%.1fm)", viewModel.trackDistanceMeters))
-                                    .font(.system(size: 13, weight: .bold))
+                            } else {
+                                Text("Froude 1:10 Mode")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(Color(white: 0.90))
+                                    .cornerRadius(6)
                             }
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(
-                                viewModel.isDrivingMode
-                                    ? LinearGradient(gradient: Gradient(colors: [Color.gray.opacity(0.5), Color.gray.opacity(0.4)]), startPoint: .leading, endPoint: .trailing)
-                                    : LinearGradient(gradient: Gradient(colors: [Color(red: 46/255, green: 180/255, blue: 80/255), Color(red: 35/255, green: 160/255, blue: 70/255)]), startPoint: .leading, endPoint: .trailing)
-                            )
-                            .cornerRadius(12)
-                            .shadow(color: viewModel.isDrivingMode ? Color.clear : Color.green.opacity(0.3), radius: 4, x: 0, y: 2)
                         }
-                        .disabled(viewModel.isDrivingMode)
                         
-                        // "Stop Drive Run" - Red / Enabled only when driving
-                        Button(action: {
-                            viewModel.stopDriveAtDestination()
-                        }) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "stop.circle.fill")
-                                    .font(.system(size: 15))
-                                Text("Stop Drive Run")
-                                    .font(.system(size: 13, weight: .bold))
-                            }
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(
-                                viewModel.isDrivingMode
-                                    ? LinearGradient(gradient: Gradient(colors: [Color(red: 225/255, green: 45/255, blue: 45/255), Color(red: 195/255, green: 30/255, blue: 30/255)]), startPoint: .leading, endPoint: .trailing)
-                                    : LinearGradient(gradient: Gradient(colors: [Color.gray.opacity(0.35), Color.gray.opacity(0.25)]), startPoint: .leading, endPoint: .trailing)
-                            )
-                            .cornerRadius(12)
-                            .shadow(color: viewModel.isDrivingMode ? Color.red.opacity(0.35) : Color.clear, radius: 4, x: 0, y: 2)
-                        }
-                        .disabled(!viewModel.isDrivingMode)
-                    }
-                    
-                    // Track Distance Input Box & Quick Presets
-                    HStack(spacing: 6) {
-                        Image(systemName: "ruler.fill")
-                            .font(.system(size: 11))
-                            .foregroundColor(.blue)
-                        Text("Track Distance:")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.primary)
-                        
-                        TextField("4.0", text: $viewModel.trackDistanceInput)
-                            .keyboardType(.decimalPad)
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .multilineTextAlignment(.center)
-                            .frame(width: 48, height: 24)
-                            .background(Color(white: 0.92))
-                            .cornerRadius(5)
-                            .disabled(viewModel.isDrivingMode)
-                            .onChange(of: viewModel.trackDistanceInput) { newVal in
-                                viewModel.updateTrackDistance(newVal)
-                            }
-                        Text("m")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.secondary)
-                        
-                        Spacer()
-                        
-                        HStack(spacing: 3) {
-                            ForEach(["2.0", "4.0", "6.0"], id: \.self) { preset in
-                                Button(action: {
-                                    viewModel.updateTrackDistance(preset)
-                                }) {
-                                    Text("\(preset)m")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(viewModel.trackDistanceInput == preset ? Color.blue : Color(white: 0.88))
-                                        .foregroundColor(viewModel.trackDistanceInput == preset ? .white : .primary)
-                                        .cornerRadius(4)
+                        // Fixed Prominent Action Buttons (Side by Side)
+                        HStack(spacing: 10) {
+                            // "Start Drive Run (4m Track)" - Green / Active
+                            Button(action: {
+                                viewModel.startDriveRun()
+                            }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "play.circle.fill")
+                                        .font(.system(size: 16))
+                                    Text(String(format: "Start Drive (%.1fm)", viewModel.trackDistanceMeters))
+                                        .font(.system(size: 13, weight: .bold))
                                 }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(
+                                    viewModel.isDrivingMode
+                                        ? LinearGradient(gradient: Gradient(colors: [Color.gray.opacity(0.5), Color.gray.opacity(0.4)]), startPoint: .leading, endPoint: .trailing)
+                                        : LinearGradient(gradient: Gradient(colors: [Color(red: 46/255, green: 180/255, blue: 80/255), Color(red: 35/255, green: 160/255, blue: 70/255)]), startPoint: .leading, endPoint: .trailing)
+                                )
+                                .cornerRadius(12)
+                                .shadow(color: viewModel.isDrivingMode ? Color.clear : Color.green.opacity(0.3), radius: 4, x: 0, y: 2)
+                            }
+                            .disabled(viewModel.isDrivingMode)
+                            
+                            // "Stop Drive Run" - Red / Enabled only when driving
+                            Button(action: {
+                                viewModel.stopDriveAtDestination()
+                            }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "stop.circle.fill")
+                                        .font(.system(size: 15))
+                                    Text("Stop Drive Run")
+                                        .font(.system(size: 13, weight: .bold))
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(
+                                    viewModel.isDrivingMode
+                                        ? LinearGradient(gradient: Gradient(colors: [Color(red: 225/255, green: 45/255, blue: 45/255), Color(red: 195/255, green: 30/255, blue: 30/255)]), startPoint: .leading, endPoint: .trailing)
+                                        : LinearGradient(gradient: Gradient(colors: [Color.gray.opacity(0.35), Color.gray.opacity(0.25)]), startPoint: .leading, endPoint: .trailing)
+                                )
+                                .cornerRadius(12)
+                                .shadow(color: viewModel.isDrivingMode ? Color.red.opacity(0.35) : Color.clear, radius: 4, x: 0, y: 2)
+                            }
+                            .disabled(!viewModel.isDrivingMode)
+                        }
+                        
+                        // Track Distance Input Box & Quick Presets
+                        HStack(spacing: 6) {
+                            Image(systemName: "ruler.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.blue)
+                            Text("Track Distance:")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.primary)
+                            
+                            TextField("4.0", text: $viewModel.trackDistanceInput)
+                                .keyboardType(.decimalPad)
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .multilineTextAlignment(.center)
+                                .frame(width: 48, height: 24)
+                                .background(Color(white: 0.92))
+                                .cornerRadius(5)
                                 .disabled(viewModel.isDrivingMode)
+                                .onChange(of: viewModel.trackDistanceInput) { newVal in
+                                    viewModel.updateTrackDistance(newVal)
+                                }
+                            Text("m")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.secondary)
+                            
+                            Spacer()
+                            
+                            HStack(spacing: 3) {
+                                ForEach(["2.0", "4.0", "6.0"], id: \.self) { preset in
+                                    Button(action: {
+                                        viewModel.updateTrackDistance(preset)
+                                    }) {
+                                        Text("\(preset)m")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(viewModel.trackDistanceInput == preset ? Color.blue : Color(white: 0.88))
+                                            .foregroundColor(viewModel.trackDistanceInput == preset ? .white : .primary)
+                                            .cornerRadius(4)
+                                    }
+                                    .disabled(viewModel.isDrivingMode)
+                                }
                             }
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(white: 0.96))
+                        .cornerRadius(6)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color(white: 0.96))
-                    .cornerRadius(6)
                     
                     // Threshold Calibration (Parked / Stationary & Moving / Driving)
                     VStack(spacing: 5) {
@@ -2071,7 +2581,7 @@ struct MonitoringScreen: View {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.system(size: 11))
                                 .foregroundColor(.orange)
-                            Text("Impact Thresholds (G-Force):")
+                            Text(viewModel.isRealWorldMode ? "Impact Thresholds (Real-World):" : "Impact Thresholds (Demo 1:10):")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundColor(.primary)
                             Spacer()
@@ -2247,9 +2757,18 @@ struct MonitoringScreen: View {
                             .font(.system(size: 24))
                             .foregroundColor(.white)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(bannerTitle)
-                                .bold()
-                                .foregroundColor(.white)
+                            HStack(spacing: 6) {
+                                Text(bannerTitle)
+                                    .bold()
+                                    .foregroundColor(.white)
+                                Text(sd.isRealWorldMode ? "[REAL-WORLD]" : "[DEMO 1:10]")
+                                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.black.opacity(0.25))
+                                    .cornerRadius(4)
+                            }
                             if isAccident || isAnyEdgeCase {
                                 HStack(spacing: 8) {
                                     if let sev = sd.passengerSeverity ?? sd.severity {
@@ -2319,11 +2838,20 @@ struct MonitoringScreen: View {
                         highlight: viewModel.sensorData?.status == "ACCIDENT"
                     )
                     DamageCard(damage: viewModel.sensorData?.cabinDamage ?? 0)
-                    if let realSpeed = viewModel.lastRealWorldSpeedKmh, realSpeed > 0 {
+                    if let realSpeed = viewModel.lastRealWorldSpeedKmh, (viewModel.isRealWorldMode || realSpeed > 0) {
+                        let speedSubtitle: String = {
+                            if viewModel.isRealWorldMode || viewModel.lastResultWasRealWorldMode {
+                                if let dv = viewModel.lastDeltaVKmh, abs(dv) >= 0.5 {
+                                    return String(format: "GPS + IMU Fused (1:1) | Δv: %+.1f km/h", dv)
+                                }
+                                return "GPS + IMU Fused (1:1)"
+                            }
+                            return String(format: "Toy: %.1fm/s (Froude 1:10)", viewModel.lastToySpeedMs ?? 0.0)
+                        }()
                         InfoCard(
                             title: "Real Vehicle Speed",
                             value: String(format: "%.1f km/h", realSpeed),
-                            sub: String(format: "Toy: %.1fm/s (Froude 1:10)", viewModel.lastToySpeedMs ?? 0.0),
+                            sub: speedSubtitle,
                             highlight: viewModel.sensorData?.status == "ACCIDENT"
                         )
                     }
@@ -2355,7 +2883,15 @@ struct MonitoringScreen: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Text("GPS Coordinates").font(.caption).foregroundColor(.gray)
-                                    if viewModel.isManualLocationActive {
+                                    if viewModel.isRealWorldMode {
+                                        Text("LIVE GPS")
+                                            .font(.system(size: 9, weight: .heavy))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green.opacity(0.15))
+                                            .foregroundColor(.green)
+                                            .cornerRadius(4)
+                                    } else if viewModel.isManualLocationActive {
                                         Text("MANUAL PIN")
                                             .font(.system(size: 9, weight: .heavy))
                                             .padding(.horizontal, 5)
@@ -2370,37 +2906,40 @@ struct MonitoringScreen: View {
                             }
                             Spacer()
                             
-                            HStack(spacing: 6) {
-                                if viewModel.isManualLocationActive {
+                            // Manual location controls are shown ONLY in Demo Mode
+                            if !viewModel.isRealWorldMode {
+                                HStack(spacing: 6) {
+                                    if viewModel.isManualLocationActive {
+                                        Button(action: {
+                                            viewModel.resetToLiveGPS()
+                                        }) {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "location.fill")
+                                                Text("Reset GPS")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 6)
+                                            .background(Color(white: 0.92))
+                                            .foregroundColor(.secondary)
+                                            .cornerRadius(8)
+                                        }
+                                    }
+                                    
                                     Button(action: {
-                                        viewModel.resetToLiveGPS()
+                                        showChangeLocationMap = true
                                     }) {
                                         HStack(spacing: 4) {
-                                            Image(systemName: "location.fill")
-                                            Text("Reset GPS")
-                                                .font(.system(size: 11, weight: .semibold))
+                                            Image(systemName: "mappin.and.ellipse")
+                                            Text("Change Location")
+                                                .font(.system(size: 12, weight: .bold))
                                         }
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 6)
-                                        .background(Color(white: 0.92))
-                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 7)
+                                        .background(Color.blue)
+                                        .foregroundColor(.white)
                                         .cornerRadius(8)
                                     }
-                                }
-                                
-                                Button(action: {
-                                    showChangeLocationMap = true
-                                }) {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "mappin.and.ellipse")
-                                        Text("Change Location")
-                                            .font(.system(size: 12, weight: .bold))
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                                    .background(Color.blue)
-                                    .foregroundColor(.white)
-                                    .cornerRadius(8)
                                 }
                             }
                         }
@@ -2478,7 +3017,7 @@ struct MonitoringScreen: View {
             .padding(12)
         }
         .background(Color(white: 0.949).edgesIgnoringSafeArea(.all))
-        .selectVehicleNavigationBarVisibility(true)
+        .navigationBarHidden(true)
         .sheet(isPresented: $showDatasetRecorder) {
             FallDatasetRecorderView(initialMode: datasetRecorderMode)
         }
@@ -2500,8 +3039,10 @@ struct MonitoringScreen: View {
             )
         }
         .onAppear {
+            viewModel.uid = uid
             viewModel.carId = carId
             viewModel.steeringSide = steeringSide
+            viewModel.syncPreselectedUserLocation()
             viewModel.startSensors()
         }
         .onDisappear {

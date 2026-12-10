@@ -112,6 +112,9 @@ namespace Accident_Detection_Backend.Controllers
                         .OrderByDescending(a => a.Alert_Id)
                         .ToListAsync();
 
+                    // Exclude Normal or Low severity incidents from pending alerts
+                    newAlerts = newAlerts.Where(a => !SeverityHelper.IsNormalOrLowSeverity(a.Accident?.Severity)).ToList();
+
                     var results = newAlerts.Select(a => new
                     {
                         alertId = a.Alert_Id,
@@ -146,6 +149,9 @@ namespace Accident_Detection_Backend.Controllers
                                     a.Accident != null)
                         .OrderByDescending(a => a.Alert_Id)
                         .ToListAsync();
+
+                    // Exclude Normal or Low severity incidents from pending alerts
+                    newAlerts = newAlerts.Where(a => !SeverityHelper.IsNormalOrLowSeverity(a.Accident?.Severity)).ToList();
 
                     var results = newAlerts.Select(a => new
                     {

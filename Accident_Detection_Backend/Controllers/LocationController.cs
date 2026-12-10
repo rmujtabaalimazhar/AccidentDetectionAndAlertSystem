@@ -1,4 +1,5 @@
 using Accident_Detection_Backend.Models;
+using Accident_Detection_Backend.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System;
@@ -61,7 +62,9 @@ namespace Accident_Detection_Backend.Controllers
                     ? request.Severity
                     : (damage >= 70 ? "High" : damage >= 30 ? "Medium" : "Low");
 
-                DateTime eventTime = request.Time ?? DateTime.Now;
+                DateTime eventTime = request.Time.HasValue
+                    ? (request.Time.Value.Kind == DateTimeKind.Utc ? request.Time.Value.ToLocalTime() : request.Time.Value)
+                    : DateTime.Now;
 
                 Accident accident = new Accident()
                 {
@@ -84,15 +87,21 @@ namespace Accident_Detection_Backend.Controllers
 
                 if (result > 0)
                 {
-                    // Generate unread alert for family members and rescue
-                    var alert = new Alert
+                    Alert? alert = null;
+                    bool shouldSendAlert = !SeverityHelper.IsNormalOrLowSeverity(accident.Severity);
+
+                    if (shouldSendAlert)
                     {
-                        Accident_Id = accident.Accident_Id,
-                        Time = accident.Time,
-                        Status = false
-                    };
-                    db.Alerts.Add(alert);
-                    db.SaveChanges();
+                        // Generate unread alert for family members and rescue only if severity is above Normal/Low
+                        alert = new Alert
+                        {
+                            Accident_Id = accident.Accident_Id,
+                            Time = accident.Time,
+                            Status = false
+                        };
+                        db.Alerts.Add(alert);
+                        db.SaveChanges();
+                    }
 
                     return Ok(new
                     {
@@ -102,7 +111,8 @@ namespace Accident_Detection_Backend.Controllers
                         damage,
                         severity = accident.Severity,
                         time = accident.Time.ToString("yyyy-MM-dd HH:mm:ss"),
-                        alertId = alert.Alert_Id
+                        alertId = alert?.Alert_Id ?? 0,
+                        alertSent = shouldSendAlert
                     });
                 }
                 else

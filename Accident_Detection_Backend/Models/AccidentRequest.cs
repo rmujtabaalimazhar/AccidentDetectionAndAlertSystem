@@ -111,5 +111,27 @@ namespace Accident_Detection_Backend.Models
             get => CustomThresholdG;
             set { if (value.HasValue) CustomThresholdG = value.Value; }
         }
+
+        // Dual-Mode Telemetry (Demo 1:10 Track Mode vs. Real-World Full-Size Car Mode)
+        public bool IsRealWorldMode { get; set; } = false;
+        public bool? Is_Real_World_Mode
+        {
+            get => IsRealWorldMode;
+            set { if (value.HasValue) IsRealWorldMode = value.Value; }
+        }
+
+        public double? RealSpeedMs { get; set; }
+        public double? Real_Speed_Ms
+        {
+            get => RealSpeedMs;
+            set { if (value.HasValue) RealSpeedMs = value.Value; }
+        }
+
+        public double? DeltaVMs { get; set; }
+        public double? Delta_V_Ms
+        {
+            get => DeltaVMs;
+            set { if (value.HasValue) DeltaVMs = value.Value; }
+        }
     }
 }

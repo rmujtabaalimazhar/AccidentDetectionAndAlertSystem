@@ -56,6 +56,7 @@ struct ContentView: View {
                     } else if role == "rescue" {
                         appState = .rescueAlerts
                     } else { 
+                        GeolocationService.shared.loadUserSelectedLocation(for: uid)
                         appState = .selectVehicle
                     }
                 },
@@ -102,6 +103,7 @@ struct ContentView: View {
     
     private func logout() {
         notificationManager.clearUserSession()
+        GeolocationService.shared.clearInMemorySelectedLocation()
         loggedInUid = ""
         appState = .login
     }
@@ -116,6 +118,7 @@ struct ContentView: View {
             } else if savedRole.lowercased() == "rescue" {
                 appState = .rescueAlerts
             } else {
+                GeolocationService.shared.loadUserSelectedLocation(for: savedId)
                 appState = .selectVehicle
             }
         }
@@ -135,6 +138,8 @@ struct ContentView: View {
     }
 }
 
-#Preview {
-    ContentView()
+struct ContentView_Previews: PreviewProvider {
+    static var previews: some View {
+        ContentView()
+    }
 }

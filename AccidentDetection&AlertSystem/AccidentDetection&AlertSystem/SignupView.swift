@@ -11,6 +11,7 @@ struct SignupView: View {
     @State private var password: String = ""
     @State private var message: String = ""
     @State private var isRescueSignup: Bool = false
+    @State private var rescueTitle: String = ""
     @State private var rescueLocation: String = ""
     @StateObject private var geo = GeolocationService.shared
     
@@ -88,6 +89,13 @@ struct SignupView: View {
                         }
                         .padding(12).background(Color(.systemGray6)).cornerRadius(10)
                     } else {
+                        // Rescue Center Title
+                        HStack(spacing: 15) {
+                            Image(systemName: "building.2.fill").foregroundColor(.red)
+                            TextField("Rescue Title (e.g. Rescue 1122 Station)", text: $rescueTitle)
+                        }
+                        .padding(12).background(Color(.systemGray6)).cornerRadius(10)
+
                         // Rescue specific location field
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -178,6 +186,10 @@ struct SignupView: View {
     
     func handleSubmit() {
         if isRescueSignup {
+            if rescueTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                message = "Please enter a title for the rescue unit"
+                return
+            }
             if password.isEmpty {
                 message = "Please enter a password for rescue registration"
                 return
@@ -214,7 +226,9 @@ struct SignupView: View {
         }
         
         let loc = rescueLocation.trimmingCharacters(in: .whitespaces).isEmpty ? "0.0,0.0" : rescueLocation.trimmingCharacters(in: .whitespaces)
+        let trimmedTitle = rescueTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let body: [String: Any] = [
+            "Title": trimmedTitle,
             "Password": password,
             "Location": loc
         ]
@@ -312,9 +326,11 @@ struct SignupView: View {
         }.resume()
     }
 }
-#Preview {
-    SignupView(
-        onBackToLogin: {},
-        onSignupSuccess: {}
-    )
+struct SignupView_Previews: PreviewProvider {
+    static var previews: some View {
+        SignupView(
+            onBackToLogin: {},
+            onSignupSuccess: {}
+        )
+    }
 }

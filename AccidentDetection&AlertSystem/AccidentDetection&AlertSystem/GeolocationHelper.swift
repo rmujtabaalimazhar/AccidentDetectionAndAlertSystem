@@ -11,8 +11,72 @@ class GeolocationService: NSObject, ObservableObject, CLLocationManagerDelegate 
     
     @Published var currentLocation: CLLocation?
     @Published var currentCoordinate: CLLocationCoordinate2D?
+    @Published var userSelectedCoordinate: CLLocationCoordinate2D?
     @Published var authorizationStatus: CLAuthorizationStatus = .notDetermined
     @Published var locationError: String?
+    
+    private func userLocationKey(for uid: String) -> String {
+        "user_selected_location_\(uid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+    
+    var effectiveCurrentCoordinate: CLLocationCoordinate2D {
+        if let selected = userSelectedCoordinate {
+            return selected
+        }
+        #if targetEnvironment(simulator)
+        if let gps = currentCoordinate, gps.longitude > -100.0 {
+            return gps
+        }
+        return CLLocationCoordinate2D(latitude: 33.6844, longitude: 73.0479)
+        #else
+        return currentCoordinate ?? CLLocationCoordinate2D(latitude: 33.6844, longitude: 73.0479)
+        #endif
+    }
+    
+    func loadUserSelectedLocation(for uid: String?) {
+        let parsed: CLLocationCoordinate2D?
+        if let uid = uid, !uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let saved = UserDefaults.standard.string(forKey: userLocationKey(for: uid))
+            parsed = GeolocationService.parseCoordinate(from: saved)
+        } else {
+            parsed = nil
+        }
+        if Thread.isMainThread {
+            self.userSelectedCoordinate = parsed
+        } else {
+            DispatchQueue.main.async {
+                self.userSelectedCoordinate = parsed
+            }
+        }
+    }
+    
+    func setUserSelectedLocation(_ coord: CLLocationCoordinate2D?, for uid: String?) {
+        if let uid = uid, !uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let key = userLocationKey(for: uid)
+            if let coord = coord {
+                UserDefaults.standard.set(GeolocationService.formatCoordinate(coord), forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        if Thread.isMainThread {
+            self.userSelectedCoordinate = coord
+        } else {
+            DispatchQueue.main.async {
+                self.userSelectedCoordinate = coord
+            }
+        }
+    }
+    
+    func clearInMemorySelectedLocation() {
+        if Thread.isMainThread {
+            self.userSelectedCoordinate = nil
+        } else {
+            DispatchQueue.main.async {
+                self.userSelectedCoordinate = nil
+            }
+        }
+    }
     
     override init() {
         super.init()

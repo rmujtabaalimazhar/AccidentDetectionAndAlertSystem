@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: accident-detection-api
+    runtime: docker
+    plan: free
+    rootDir: Accident_Detection_Backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: DATABASE_URL
+        sync: false

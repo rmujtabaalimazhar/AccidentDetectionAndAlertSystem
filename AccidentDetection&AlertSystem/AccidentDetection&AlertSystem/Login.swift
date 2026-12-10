@@ -51,6 +51,11 @@ struct LoginView: View {
                 }
                 .padding(.top, 16)
                 
+                // Main Page Simulation Mode Selector (Demo 1:10 vs Real-World)
+                OperatingModeSwitcherCard(compact: true)
+                    .padding(.horizontal)
+                    .padding(.top, 6)
+
                 // Segmented control
                 Picker("Account Type", selection: $isRescueLogin.animation(.easeInOut)) {
                     Text("Driver / User").tag(false)
@@ -58,7 +63,7 @@ struct LoginView: View {
                 }
                 .pickerStyle(SegmentedPickerStyle())
                 .padding(.horizontal)
-                .padding(.top, 30)
+                .padding(.top, 6)
             
                 
                 // Scrollable & Swipeable Portals (Driver & Rescue Team)
@@ -342,6 +347,11 @@ struct LoginView: View {
                     return
                 }
                 if (200...299).contains(httpResponse.statusCode) {
+                    if let data = data,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let loc = json["location"] as? String {
+                        UserDefaults.standard.set(loc, forKey: "savedRescueLocation")
+                    }
                     message = "Rescue verified! Loading dispatches..."
                     NotificationManager.shared.setUserSession(role: "rescue", identifier: String(rid))
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
@@ -418,16 +428,18 @@ struct LoginView: View {
         }.resume()
     }}
 
-#Preview {
-    LoginView(
-        onLoginSuccess: { role, uid in
-            print("Logged in as \(role) with uid \(uid)")
-        },
-        onShowSignup: {
-            print("Go to Signup")
-        },
-        onShowForgotPassword: {
-            print("Go to Forgot Password")
-        }
-    )
+struct LoginView_Previews: PreviewProvider {
+    static var previews: some View {
+        LoginView(
+            onLoginSuccess: { role, uid in
+                print("Logged in as \(role) with uid \(uid)")
+            },
+            onShowSignup: {
+                print("Go to Signup")
+            },
+            onShowForgotPassword: {
+                print("Go to Forgot Password")
+            }
+        )
+    }
 }

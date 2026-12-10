@@ -71,10 +71,12 @@ namespace AccidentDetectionApi.Controllers
                     .Where(x => x.Category_Id == categoryId)
                     .ToListAsync();
 
+                bool isRealWorldMode = request.IsRealWorldMode;
+
                 // ======================================================================
-                // DUAL-SCENARIO: MANUAL HARD BRAKE IN ACTIVE DRIVING MODE
+                // DUAL-SCENARIO: MANUAL HARD BRAKE IN ACTIVE DRIVING MODE (DEMO MODE ONLY)
                 // ======================================================================
-                if (request.IsManualHardBrake)
+                if (!isRealWorldMode && request.IsManualHardBrake)
                 {
                     double dTrack = (request.TrackDistanceMeters.HasValue && request.TrackDistanceMeters.Value > 0)
                         ? request.TrackDistanceMeters.Value
@@ -118,19 +120,19 @@ namespace AccidentDetectionApi.Controllers
                         trackDistanceMeters = dTrack,
                         calculatedTrackAccel = Math.Round(aTrackDecel, 2),
                         gForce = Math.Round(gTrackDecel, 2),
-                        time = (request.Time ?? DateTime.Now).ToString("yyyy-MM-dd HH:mm:ss"),
+                        time = ResolveLocalEventTime(request.Time).ToString("yyyy-MM-dd HH:mm:ss"),
                         startNode = 0,
                         targetNode = 0
                     });
                 }
 
                 // ======================================================================
-                // DUAL-SCENARIO: NORMAL DRIVE COMPLETED (NO ACCIDENT, NO HARD BRAKING)
+                // DUAL-SCENARIO: NORMAL DRIVE COMPLETED (NO ACCIDENT, NO HARD BRAKING — DEMO MODE ONLY)
                 // ======================================================================
                 bool isExplicitNoAccident = (!string.IsNullOrWhiteSpace(request.ImpactSide) && request.ImpactSide.Contains("No Accident", StringComparison.OrdinalIgnoreCase)) ||
                                             (!string.IsNullOrWhiteSpace(request.AccidentType) && request.AccidentType.Contains("No Accident", StringComparison.OrdinalIgnoreCase));
 
-                if (request.IsDrivingMode && !request.IsManualHardBrake && isExplicitNoAccident)
+                if (!isRealWorldMode && request.IsDrivingMode && !request.IsManualHardBrake && isExplicitNoAccident)
                 {
                     double dTrack = (request.TrackDistanceMeters.HasValue && request.TrackDistanceMeters.Value > 0)
                         ? request.TrackDistanceMeters.Value
@@ -174,22 +176,24 @@ namespace AccidentDetectionApi.Controllers
                         trackDistanceMeters = dTrack,
                         calculatedTrackAccel = Math.Round(aTrack, 2),
                         gForce = Math.Round(gTrack, 2),
-                        time = (request.Time ?? DateTime.Now).ToString("yyyy-MM-dd HH:mm:ss"),
+                        time = ResolveLocalEventTime(request.Time).ToString("yyyy-MM-dd HH:mm:ss"),
                         startNode = 0,
                         targetNode = 0
                     });
                 }
 
                 // ======================================================================
-                // DUAL-SCENARIO G-FORCE & ACCELERATION EVALUATION
+                // DUAL-MODE & DUAL-SCENARIO G-FORCE & SPEED EVALUATION
                 // ======================================================================
-                // SCENARIO 1 (STATIONARY / PARKED MODE):
-                //   Car is stationary (IsDrivingMode == false). Accelerations derive purely from IMU sensor magnitude (sqrt(ax^2+ay^2+az^2)).
-                //   Hard braking edge case is disabled.
-                // SCENARIO 2 (ACTIVE DRIVING / RUNNING MODE):
-                //   Car is driving on track (IsDrivingMode == true). Acceleration derives from distance/time kinematics: a = (2*d)/(t^2).
-                //   G_calc = a / 9.81 feeds directly into 1:10 volumetric scaling and chassis propagation.
-                bool isDrivingMode = request.IsDrivingMode || (request.ElapsedTimeSeconds.HasValue && request.ElapsedTimeSeconds.Value > 0.1);
+                // DEMO MODE (IsRealWorldMode == false):
+                //   SCENARIO 1 (STATIONARY / PARKED): Pure IMU G-force.
+                //   SCENARIO 2 (ACTIVE DRIVING ON TRACK): Track kinematics a = (2*d)/(t^2) + Froude 1:10 scaling.
+                // REAL-WORLD MODE (IsRealWorldMode == true):
+                //   Bypass 4m track and Froude scaling completely.
+                //   Use GPS/IMU fused speed directly (v_real = RealSpeedMs * 3.6) and pure measured IMU G-force.
+                bool isDrivingMode = isRealWorldMode
+                    ? (request.IsDrivingMode || (request.RealSpeedMs.HasValue && request.RealSpeedMs.Value * 3.6 >= 8.0))
+                    : (request.IsDrivingMode || (request.ElapsedTimeSeconds.HasValue && request.ElapsedTimeSeconds.Value > 0.1));
 
                 double d = (request.TrackDistanceMeters.HasValue && request.TrackDistanceMeters.Value > 0)
                     ? request.TrackDistanceMeters.Value
@@ -201,9 +205,23 @@ namespace AccidentDetectionApi.Controllers
                 double? realWorldSpeedKmh = null;
                 bool isTrackCalculationUsed = false;
 
-                if (isDrivingMode && request.ElapsedTimeSeconds.HasValue && request.ElapsedTimeSeconds.Value > 0.05)
+                double vehicleMassKg = ResolveVehicleMassKg(category, car, request);
+
+                if (isRealWorldMode)
                 {
-                    // SCENARIO 2: Active Driving Mode (Track Timer Active)
+                    // REAL-WORLD MODE: Bypass 4m track and Froude scaling
+                    isTrackCalculationUsed = false;
+                    toyImpactSpeedMs = null;
+                    calculatedTrackAccel = null;
+                    gForce = DeriveGForce(request);
+                    if (request.RealSpeedMs.HasValue && request.RealSpeedMs.Value >= 0)
+                    {
+                        realWorldSpeedKmh = request.RealSpeedMs.Value * 3.6;
+                    }
+                }
+                else if (isDrivingMode && request.ElapsedTimeSeconds.HasValue && request.ElapsedTimeSeconds.Value > 0.05)
+                {
+                    // DEMO SCENARIO 2: Active Driving Mode (Track Timer Active)
                     double t = request.ElapsedTimeSeconds.Value;
                     double vAvg = d / t;
                     double vImpact = (2.0 * d) / t;
@@ -225,34 +243,28 @@ namespace AccidentDetectionApi.Controllers
 
                     // Effective crash G-force combines kinematic impact deceleration with measured IMU sensor shock
                     gForce = Math.Max(kinematicCrashG, sensorG);
+
+                    realWorldSpeedKmh = ScalingFactors.CalculateRealWorldSpeedKmh(toyImpactSpeedMs.Value, vehicleMassKg);
                 }
                 else
                 {
-                    // SCENARIO 1: Stationary / Parked Mode (Timer NOT Active)
+                    // DEMO SCENARIO 1: Stationary / Parked Mode (Timer NOT Active)
                     gForce = DeriveGForce(request);
                 }
 
-                double vehicleMassKg = ResolveVehicleMassKg(category, car, request);
-                if (toyImpactSpeedMs.HasValue)
-                {
-                    realWorldSpeedKmh = ScalingFactors.CalculateRealWorldSpeedKmh(toyImpactSpeedMs.Value, vehicleMassKg);
-                }
+                double? deltaVKmh = request.DeltaVMs.HasValue ? request.DeltaVMs.Value * 3.6 : (double?)null;
 
                 double toyMassKg = request.ToyMassKg.HasValue && request.ToyMassKg.Value > 0
                     ? request.ToyMassKg.Value
                     : _scaling.ToyMassKg;
 
-                double gravX = request.GravityX ?? 0.0;
-                double gravY = request.GravityY ?? 0.0;
-                double gravZ = request.GravityZ ?? 0.0;
-
-                // Dynamic User Acceleration (subtracting gravity baseline):
-                // a_user_x = AccelX - GravityX  (Left/Right axis)
-                // a_user_y = AccelY - GravityY  (Front/Rear axis)
+                // Dynamic User Acceleration (AccelX/Y/Z from frontend already have gravity removed):
+                // a_user_x = AccelX  (Left/Right axis)
+                // a_user_y = AccelY  (Front/Rear axis)
                 // a_user_mag = sqrt(a_user_x^2 + a_user_y^2 + a_user_z^2)
-                double a_user_x = request.AccelX - gravX;
-                double a_user_y = request.AccelY - gravY;
-                double a_user_z = request.AccelZ - gravZ;
+                double a_user_x = request.AccelX;
+                double a_user_y = request.AccelY;
+                double a_user_z = request.AccelZ;
                 double a_user_mag = Math.Sqrt(a_user_x * a_user_x + a_user_y * a_user_y + a_user_z * a_user_z);
                 double a_user_mag_G = a_user_mag > 5.0 ? (a_user_mag / 9.81) : a_user_mag;
                 if (a_user_mag_G == 0 && gForce > 0) a_user_mag_G = gForce;
@@ -301,16 +313,32 @@ namespace AccidentDetectionApi.Controllers
                 bool isRollover = isViolentRotation || isRoofInverted || isSideRolled || isExplicitRollover;
 
                 // 2B. DIRECTIONAL IMPACT / SIDE COLLISION (Signed 2D Axis Matrix):
-                //   CHECK: Peak dynamic acceleration a_user_mag >= 2.5G (or 1.5G in active driving / explicit impact)
-                bool isExplicitImpact = !string.IsNullOrWhiteSpace(request.AccidentType) && 
-                    (request.AccidentType.Contains("Impact", StringComparison.OrdinalIgnoreCase) || 
+                //   Demo defaults: 2.5G parked / 1.5G moving.
+                //   Real-World defaults: 3.5G parked / 3.0G moving.
+                bool isExplicitImpact = !string.IsNullOrWhiteSpace(request.AccidentType) &&
+                    (request.AccidentType.Contains("Impact", StringComparison.OrdinalIgnoreCase) ||
                      request.AccidentType.Contains("Collision", StringComparison.OrdinalIgnoreCase) ||
                      request.AccidentType.Contains("Front", StringComparison.OrdinalIgnoreCase) ||
                      request.AccidentType.Contains("Rear", StringComparison.OrdinalIgnoreCase) ||
                      request.AccidentType.Contains("Side", StringComparison.OrdinalIgnoreCase));
 
-                double impactGThreshold = request.CustomThresholdG ?? (isDrivingMode ? 1.5 : 2.5);
-                bool isDirectionalImpact = a_user_mag_G >= impactGThreshold || gForce >= impactGThreshold || isExplicitImpact;
+                double defaultThresholdG = isRealWorldMode
+                    ? (isDrivingMode ? 3.0 : 3.5)
+                    : (isDrivingMode ? 1.5 : 2.5);
+                double impactGThreshold = request.CustomThresholdG ?? defaultThresholdG;
+
+                double effectiveGPreCheck = Math.Max(gForce, a_user_mag_G);
+                double preImpactSpeedKmh = realWorldSpeedKmh ?? 0.0;
+                double realWorldLongG = isUpright ? Math.Abs(a_user_z) : Math.Abs(a_user_y);
+
+                // Speed-aware filtering in Real-World Mode:
+                // - Door slam / curb bump while parked (< 3 km/h and peak G < 3.5G) -> reject as safe/minor unless rollover
+                bool isRealWorldParkedMinorTap = isRealWorldMode && !isRollover && preImpactSpeedKmh < 3.0 && effectiveGPreCheck < 3.5;
+                // - Hard braking confirmed when longitudinal decel < 1.2G with GPS speed drop (Δv <= -10 km/h) without violent gyro
+                bool isRealWorldHardBraking = isRealWorldMode && !isRollover && realWorldLongG < 1.2 && deltaVKmh.HasValue && deltaVKmh.Value <= -10.0 && totalGyro < 1.5;
+
+                bool isDirectionalImpact = !isRealWorldParkedMinorTap && !isRealWorldHardBraking &&
+                    (a_user_mag_G >= impactGThreshold || gForce >= impactGThreshold || isExplicitImpact);
 
                 if (isRollover || isDirectionalImpact)
                 {
@@ -373,22 +401,34 @@ namespace AccidentDetectionApi.Controllers
                             ? car.Steering_Side.Trim()
                             : "Right-Hand");
 
-                    // Calculate Scaled Real-World Force (Froude Similitude Law: F = m * a)
+                    // Calculate Real-World Impact Force:
+                    //   Demo Mode (1:10): Froude Similitude Law via ToRealWorldForce (divides by 0.001 ForceScale)
+                    //   Real-World Mode (1:1): Direct Newtonian force F_real = M_veh * (G_eff * 9.81) (bypasses 0.001 ForceScale)
                     double effectiveG = Math.Max(gForce, a_user_mag_G);
-                    double toyForceNewtons = toyMassKg * (effectiveG * 9.81);
-                    double realWorldForceNewtons = _scaling.ToRealWorldForce(toyForceNewtons, vehicleMassKg);
+                    double toyForceNewtons;
+                    double realWorldForceNewtons;
+                    if (isRealWorldMode)
+                    {
+                        toyForceNewtons = 0.0;
+                        realWorldForceNewtons = _scaling.CalculateDirectRealWorldForce(effectiveG, vehicleMassKg);
+                    }
+                    else
+                    {
+                        toyForceNewtons = toyMassKg * (effectiveG * 9.81);
+                        realWorldForceNewtons = _scaling.ToRealWorldForce(toyForceNewtons, vehicleMassKg);
+                    }
 
                     // Propagate force starting from mapped Chassis Node (Front:2, FL:1, FR:3, L:17, R:18, Rear:20, RL:19, RR:21)
                     int startNode = ResolveStartNode(nodeEntities, categoryId, impactSide);
 
                     
-                    var absorptionMap = nodeEntities.ToDictionary(n => n.Node_Id, n => (double)(n.Force ?? 0.0m));
+                    var absorptionMap = nodeEntities.ToDictionary(n => n.Node_Id, n => (double)(n.Force ?? 0.0m) * 1000.0);
                     var (nodeForces, deadEndForces) = PropagateForceThroughChassis(connectionEntities, absorptionMap, startNode, realWorldForceNewtons, isRollover);
                     double totalDeadEndForce = deadEndForces.Values.Sum();
 
                     // Central cabin overhead / passenger cell node
                     int centralCabinNodeId = (categoryId == 2 || categoryId == 3) ? 14 : 13;
-                    double intrusionContribution = deadEndForces.Values.DefaultIfEmpty(0).Max();
+                    double intrusionContribution = deadEndForces.Values.DefaultIfEmpty(0).Sum();
                     double distributedCabinForce = nodeForces.ContainsKey(centralCabinNodeId)
                         ? nodeForces[centralCabinNodeId]
                         : (nodeForces.Any() ? nodeForces.Values.Max() * 0.35 : realWorldForceNewtons * 0.25);
@@ -449,12 +489,17 @@ namespace AccidentDetectionApi.Controllers
                         ? (string.IsNullOrEmpty(request.Location) ? "Unknown" : request.Location)
                         : $"{request.Latitude:F6},{request.Longitude:F6}";
 
-                    DateTime eventTime = request.Time ?? DateTime.Now;
+                    DateTime eventTime = ResolveLocalEventTime(request.Time);
 
-                    bool isPreAccidentManual = request.IsManualLocation;
+                    // Real-World Mode always records pure live GPS (manual pre-accident pins are Demo Mode only)
+                    bool isPreAccidentManual = !isRealWorldMode && request.IsManualLocation;
                     string manualSetByChanger = !string.IsNullOrWhiteSpace(request.ManualLocationSetBy)
                         ? request.ManualLocationSetBy.Trim()
                         : "Victim (Selected Location)";
+
+                    string overallSeverity = SeverityHelper.GetAisRank(injuries.DriverAIS) > SeverityHelper.GetAisRank(injuries.PassengerAIS)
+                        ? $"{injuries.DriverSeverity} ({injuries.DriverAIS})"
+                        : $"{injuries.PassengerSeverity} ({injuries.PassengerAIS})";
 
                     var accidentRecord = new Accident
                     {
@@ -468,7 +513,7 @@ namespace AccidentDetectionApi.Controllers
                         Impact_Side = impactSide,
                         ImpactForce = (decimal)realWorldForceNewtons,
                         CabinForce = (decimal)cabinDamagePercent,
-                        Severity = $"{injuries.PassengerSeverity} ({injuries.PassengerAIS})",
+                        Severity = overallSeverity,
                         Time = eventTime
                     };
 
@@ -505,30 +550,43 @@ namespace AccidentDetectionApi.Controllers
                         Console.WriteLine($"[DetectAccident] History log warning: {histEx.Message}");
                     }
 
-                    // Generate Unread Alert Record for Family & Rescue
-                    var alert = new Alert
-                    {
-                        Accident_Id = accidentRecord.Accident_Id,
-                        Time = accidentRecord.Time,
-                        Status = false
-                    };
+                    // Determine whether this accident qualifies for emergency alerts.
+                    // If severity is Normal or Low, do not generate alert or notify guardians and rescue.
+                    bool shouldSendAlert = SeverityHelper.ShouldSendAlert(injuries.PassengerSeverity, injuries.DriverSeverity);
+                    Alert? alert = null;
 
-                    db.Alerts.Add(alert);
-                    await db.SaveChangesAsync();
-
-                    // Dispatch Emergency Push Notifications
-                    try
+                    if (shouldSendAlert)
                     {
-                        await _pushService.SendAccidentAlertNotificationAsync(db, accidentRecord, alert);
+                        // Generate Unread Alert Record for Family & Rescue (Moderate, Severe, Critical)
+                        alert = new Alert
+                        {
+                            Accident_Id = accidentRecord.Accident_Id,
+                            Time = accidentRecord.Time,
+                            Status = false
+                        };
+
+                        db.Alerts.Add(alert);
+                        await db.SaveChangesAsync();
+
+                        // Dispatch Emergency Push Notifications
+                        try
+                        {
+                            await _pushService.SendAccidentAlertNotificationAsync(db, accidentRecord, alert);
+                        }
+                        catch (Exception notifEx)
+                        {
+                            Console.WriteLine($"[DetectAccident] Notification trigger error: {notifEx.Message}");
+                        }
                     }
-                    catch (Exception notifEx)
+                    else
                     {
-                        Console.WriteLine($"[DetectAccident] Notification trigger error: {notifEx.Message}");
+                        Console.WriteLine($"[DetectAccident] Accident #{accidentRecord.Accident_Id} has Normal/Low severity ({accidentRecord.Severity}). Skipping alert generation and notification dispatch for guardians and rescue.");
                     }
 
                     return Ok(new
                     {
-                        alertId = alert.Alert_Id,
+                        alertId = alert?.Alert_Id,
+                        alertSent = shouldSendAlert,
                         accidentId = accidentRecord.Accident_Id,
                         carId = accidentRecord.Car_Id,
                         accidentType = accidentType,
@@ -536,22 +594,25 @@ namespace AccidentDetectionApi.Controllers
                         steeringSide = steeringSide,
 
                         gForce = Math.Round(effectiveG, 2),
-                        toyMassKg = toyMassKg,
-                        toyForce = Math.Round(toyForceNewtons, 2),
+                        toyMassKg = isRealWorldMode ? (double?)null : toyMassKg,
+                        toyForce = isRealWorldMode ? (double?)null : Math.Round(toyForceNewtons, 2),
                         realWorldForce = Math.Round(realWorldForceNewtons, 2),
                         vehicleMassKg = Math.Round(vehicleMassKg, 2),
-                        lengthScaleFactor = _scaling.LengthScaleFactor,
-                        forceScaleRatio = _scaling.ForceScale,
+                        lengthScaleFactor = isRealWorldMode ? 1.0 : _scaling.LengthScaleFactor,
+                        forceScaleRatio = isRealWorldMode ? 1.0 : _scaling.ForceScale,
                         baselineReferenceMassKg = _scaling.BaselineReferenceMassKg,
 
-                        // Dual-Scenario & Track Calibration Metrics
+                        // Dual-Mode & Track Calibration Metrics
+                        isRealWorldMode = isRealWorldMode,
                         isDrivingMode = isDrivingMode,
                         isManualHardBrake = false,
-                        elapsedTimeSeconds = request.ElapsedTimeSeconds,
-                        trackDistanceMeters = d,
-                        calculatedTrackAccel = calculatedTrackAccel.HasValue ? (double?)Math.Round(calculatedTrackAccel.Value, 2) : null,
-                        toyImpactSpeedMs = toyImpactSpeedMs.HasValue ? (double?)Math.Round(toyImpactSpeedMs.Value, 2) : null,
+                        elapsedTimeSeconds = isRealWorldMode ? (double?)null : request.ElapsedTimeSeconds,
+                        trackDistanceMeters = isRealWorldMode ? (double?)null : d,
+                        calculatedTrackAccel = isRealWorldMode ? null : (calculatedTrackAccel.HasValue ? (double?)Math.Round(calculatedTrackAccel.Value, 2) : null),
+                        toyImpactSpeedMs = isRealWorldMode ? null : (toyImpactSpeedMs.HasValue ? (double?)Math.Round(toyImpactSpeedMs.Value, 2) : null),
                         realWorldSpeedKmh = realWorldSpeedKmh.HasValue ? (double?)Math.Round(realWorldSpeedKmh.Value, 1) : null,
+                        deltaVMs = request.DeltaVMs.HasValue ? (double?)Math.Round(request.DeltaVMs.Value, 2) : null,
+                        deltaVKmh = deltaVKmh.HasValue ? (double?)Math.Round(deltaVKmh.Value, 1) : null,
                         isTrackCalculationUsed = isTrackCalculationUsed,
 
                         impactForce = Math.Round(realWorldForceNewtons, 2),
@@ -580,14 +641,15 @@ namespace AccidentDetectionApi.Controllers
                 // ======================================================================
                 // [TIER 3: DRIVING DYNAMIC EDGE CASES — SECONDARY FILTER]
                 // ======================================================================
-                // Evaluate Tier 3 ONLY IF Tier 1 (Fall) and Tier 2 (Accidents) are ALL FALSE (a_user_mag < 2.5G and totalGyro < 50 rad/s)
-                var (isEdgeCase, filterReason, edgeCaseType) = EvaluateFalseAlarmFilters(request, gForce, a_user_x, a_user_y, a_user_z, a_user_mag_G, totalGyro);
+                // Evaluate Tier 3 ONLY IF Tier 1 (Fall) and Tier 2 (Accidents) are ALL FALSE
+                var (isEdgeCase, filterReason, edgeCaseType) = EvaluateFalseAlarmFilters(request, gForce, a_user_x, a_user_y, a_user_z, a_user_mag_G, totalGyro, isDrivingMode, realWorldSpeedKmh, deltaVKmh, isUpright);
                 if (isEdgeCase)
                 {
-                    return HandleDrivingEdgeCase(request, gForce, toyMassKg, edgeCaseType, filterReason);
+                    double edgeCaseMassKg = isRealWorldMode ? vehicleMassKg : toyMassKg;
+                    return HandleDrivingEdgeCase(request, gForce, edgeCaseMassKg, edgeCaseType, filterReason, realWorldSpeedKmh, deltaVKmh);
                 }
 
-                return NoAccident(filterReason);
+                return NoAccident(filterReason, isRealWorldMode, realWorldSpeedKmh, deltaVKmh);
             }
             catch (Exception ex)
             {
@@ -642,7 +704,7 @@ namespace AccidentDetectionApi.Controllers
             double vehicleWeightKg = ResolveVehicleMassKg(category, vehicle, new AccidentRequest { CarId = vehicle.Car_Id });
 
             var nodeEntities = await db.Nodes.Where(n => n.Category_Id == vehicle.Category_Id).ToListAsync();
-            var nodeAbsorptionMap = nodeEntities.ToDictionary(n => n.Node_Id, n => (double)(n.Force ?? 0m));
+            var nodeAbsorptionMap = nodeEntities.ToDictionary(n => n.Node_Id, n => (double)(n.Force ?? 0m) * 1000.0);
 
             double realWorldForceN = _scaling.CalculateRealWorldForce(gForce, vehicleWeightKg);
             double cabinTransmittedForceN = PropagateForceToCabin(realWorldForceN, nodeAbsorptionMap, payload.ImpactNode);
@@ -676,7 +738,7 @@ namespace AccidentDetectionApi.Controllers
                 if (request.Latitude < -90.0 || request.Latitude > 90.0 || request.Longitude < -180.0 || request.Longitude > 180.0)
                     return BadRequest(new { status = "ERROR", message = "Coordinates out of valid geographical range." });
 
-                var now = DateTime.UtcNow;
+                var now = DateTime.Now;
 
                 var accident = await db.Accidents.FirstOrDefaultAsync(a => a.Accident_Id == request.AccidentId);
                 if (accident == null)
@@ -793,7 +855,7 @@ namespace AccidentDetectionApi.Controllers
                 if (accident == null)
                     return NotFound(new { status = "ERROR", message = "Accident record not found." });
 
-                var now = DateTime.UtcNow;
+                var now = DateTime.Now;
                 string newCoords = $"{request.Latitude.ToString(System.Globalization.CultureInfo.InvariantCulture)},{request.Longitude.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
 
                 // Ensure OriginalLocation preserves the initial accident site
@@ -869,7 +931,7 @@ namespace AccidentDetectionApi.Controllers
                 if (accident == null)
                     return NotFound(new { status = "ERROR", message = "Accident record not found." });
 
-                var now = DateTime.UtcNow;
+                var now = DateTime.Now;
                 accident.IsManualLocation = false;
                 accident.ManualLocationSetBy = null;
                 accident.ManualLocationUpdatedAt = null;
@@ -961,7 +1023,7 @@ namespace AccidentDetectionApi.Controllers
                     originalLocation = accident.OriginalLocation ?? accident.Location,
                     isManualLocation = accident.IsManualLocation,
                     manualLocationSetBy = accident.ManualLocationSetBy,
-                    updatedAt = (accident.ManualLocationUpdatedAt ?? accident.Time).ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                    updatedAt = (accident.ManualLocationUpdatedAt ?? accident.Time).ToString("yyyy-MM-ddTHH:mm:ss"),
                     status = accident.IsManualLocation ? "MANUAL" : "LAST_KNOWN"
                 });
             }
@@ -1059,13 +1121,25 @@ namespace AccidentDetectionApi.Controllers
                     manualLocationSetBy = accident.ManualLocationSetBy,
                     impactSide = accident.Impact_Side,
                     severity = accident.Severity,
-                    time = accident.Time.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    time = accident.Time.ToString("yyyy-MM-ddTHH:mm:ss")
                 });
             }
             catch (Exception ex)
             {
                 return StatusCode(500, new { status = "ERROR", message = ex.Message });
             }
+        }
+
+        private static DateTime ResolveLocalEventTime(DateTime? requestTime)
+        {
+            if (!requestTime.HasValue)
+                return DateTime.Now;
+
+            var dt = requestTime.Value;
+            if (dt.Kind == DateTimeKind.Utc)
+                return dt.ToLocalTime();
+
+            return dt;
         }
 
         private static (double lat, double lon)? ParseCoordinates(string? locStr)
@@ -1082,7 +1156,7 @@ namespace AccidentDetectionApi.Controllers
             return null;
         }
 
-        private IActionResult NoAccident(string reason)
+        private IActionResult NoAccident(string reason, bool isRealWorldMode = false, double? realWorldSpeedKmh = null, double? deltaVKmh = null)
         {
             return Ok(new
             {
@@ -1094,6 +1168,10 @@ namespace AccidentDetectionApi.Controllers
                 cabinForce = 0.0,
                 deadEndTransferForce = 0.0,
                 isRollover = false,
+                isRealWorldMode = isRealWorldMode,
+                isTrackCalculationUsed = false,
+                realWorldSpeedKmh = realWorldSpeedKmh.HasValue ? (double?)Math.Round(realWorldSpeedKmh.Value, 1) : null,
+                deltaVKmh = deltaVKmh.HasValue ? (double?)Math.Round(deltaVKmh.Value, 1) : null,
                 severity = "None (AIS 0)",
                 aisLevel = "AIS 0",
                 passengerSeverity = "None (AIS 0)",
@@ -1194,7 +1272,7 @@ namespace AccidentDetectionApi.Controllers
         private IActionResult HandlePhoneFallEdgeCase(AccidentRequest request, double gForce, double toyMassKg)
         {
             double toyForceNewtons = toyMassKg * (gForce * 9.81);
-            string timeString = (request.Time ?? DateTime.Now).ToString("yyyy-MM-dd HH:mm:ss");
+            string timeString = ResolveLocalEventTime(request.Time).ToString("yyyy-MM-dd HH:mm:ss");
 
             return Ok(new
             {
@@ -1207,6 +1285,8 @@ namespace AccidentDetectionApi.Controllers
                 cabinForce = 0.0,
                 deadEndTransferForce = 0.0,
                 isRollover = false,
+                isRealWorldMode = request.IsRealWorldMode,
+                isTrackCalculationUsed = false,
                 severity = "Safe (Phone Fall Edge Case)",
                 aisLevel = "AIS 0",
                 passengerSeverity = "Safe (Edge Case)",
@@ -1227,10 +1307,10 @@ namespace AccidentDetectionApi.Controllers
         /// returns explicit edge case classification with 0% vehicle cabin damage,
         /// rendering on the user dashboard just like the Phone Fall edge case.
         /// </summary>
-        private IActionResult HandleDrivingEdgeCase(AccidentRequest request, double gForce, double toyMassKg, string edgeCaseType, string reason)
+        private IActionResult HandleDrivingEdgeCase(AccidentRequest request, double gForce, double massKg, string edgeCaseType, string reason, double? realWorldSpeedKmh = null, double? deltaVKmh = null)
         {
-            double toyForceNewtons = toyMassKg * (gForce * 9.81);
-            string timeString = (request.Time ?? DateTime.Now).ToString("yyyy-MM-dd HH:mm:ss");
+            double forceNewtons = massKg * (gForce * 9.81);
+            string timeString = ResolveLocalEventTime(request.Time).ToString("yyyy-MM-dd HH:mm:ss");
 
             return Ok(new
             {
@@ -1238,11 +1318,15 @@ namespace AccidentDetectionApi.Controllers
                 accidentType = edgeCaseType,
                 impactSide = $"{edgeCaseType} (Edge Case)",
                 steeringSide = !string.IsNullOrWhiteSpace(request.SteeringSide) ? request.SteeringSide : "Right-Hand",
-                impactForce = Math.Round(toyForceNewtons, 2),
+                impactForce = Math.Round(forceNewtons, 2),
                 cabinDamage = 0.0,
                 cabinForce = 0.0,
                 deadEndTransferForce = 0.0,
                 isRollover = false,
+                isRealWorldMode = request.IsRealWorldMode,
+                isTrackCalculationUsed = false,
+                realWorldSpeedKmh = realWorldSpeedKmh.HasValue ? (double?)Math.Round(realWorldSpeedKmh.Value, 1) : null,
+                deltaVKmh = deltaVKmh.HasValue ? (double?)Math.Round(deltaVKmh.Value, 1) : null,
                 severity = "Safe (Edge Case)",
                 aisLevel = "AIS 0",
                 passengerSeverity = "Safe (Edge Case)",
@@ -1278,29 +1362,42 @@ namespace AccidentDetectionApi.Controllers
             double a_user_y,
             double a_user_z,
             double a_user_mag_G,
-            double totalGyro)
+            double totalGyro,
+            bool isDrivingMode,
+            double? realWorldSpeedKmh,
+            double? deltaVKmh,
+            bool isUpright)
         {
             string reqType = request.AccidentType ?? "";
             string reqSide = request.ImpactSide ?? "";
+            double effectiveG = Math.Max(gForce, a_user_mag_G);
+            double longAccelG = isUpright ? Math.Abs(a_user_z) : Math.Abs(a_user_y);
 
             // 3A. HARD BRAKING:
-            // Evaluated ONLY IF vehicle is in Active Driving Mode (request.IsDrivingMode == true).
+            // Evaluated ONLY IF vehicle is in Active Driving Mode (or moving in Real-World Mode).
             // Hard braking is DISABLED in Stationary / Parked Mode (a stationary vehicle cannot brake).
-            if (request.IsDrivingMode)
+            if (isDrivingMode || (request.IsRealWorldMode && realWorldSpeedKmh.HasValue && realWorldSpeedKmh.Value >= 3.0))
             {
+                // Real-World Mode speed-aware Hard Braking confirmation:
+                // Longitudinal decel < 1.2G coinciding with GPS speed dropping (Δv <= -10 km/h) without violent gyro rotation.
+                if (request.IsRealWorldMode && deltaVKmh.HasValue && deltaVKmh.Value <= -10.0 && longAccelG < 1.2 && totalGyro < 1.5)
+                {
+                    return (true, $"Hard Braking (Real-World): Longitudinal deceleration ({longAccelG:F2}G < 1.2G) with GPS speed drop (Δv={deltaVKmh.Value:F1} km/h) and low gyro ({totalGyro:F2} rad/s).", "Hard Braking");
+                }
+
                 double durationSec = (request.ImpactDurationMs.HasValue && request.ImpactDurationMs.Value > 0)
                     ? (request.ImpactDurationMs.Value / 1000.0)
                     : 0.25; // default 250ms window
-                double integratedDecel = Math.Abs(a_user_y) * 9.81 * durationSec;
+                double integratedDecel = longAccelG * 9.81 * durationSec;
                 bool isExplicitHardBraking = reqType.Contains("Braking", StringComparison.OrdinalIgnoreCase) ||
                                              reqSide.Contains("Braking", StringComparison.OrdinalIgnoreCase);
-                bool isHardBraking = ((integratedDecel >= 2.5 || Math.Abs(a_user_y) >= 1.0) || isExplicitHardBraking)
+                bool isHardBraking = ((integratedDecel >= 2.5 || longAccelG >= 1.0) || isExplicitHardBraking)
                                      && Math.Abs(a_user_x) < 0.6
                                      && totalGyro < 1.5;
 
                 if (isHardBraking)
                 {
-                    return (true, $"Hard Braking: Longitudinal deceleration (int={integratedDecel:F2} m/s, ay={a_user_y:F2}G) within ABS stopping limits with low lateral force ({a_user_x:F2}G) and gyro ({totalGyro:F2} rad/s).", "Hard Braking");
+                    return (true, $"Hard Braking: Longitudinal deceleration (int={integratedDecel:F2} m/s, a_long={longAccelG:F2}G) within ABS stopping limits with low lateral force ({a_user_x:F2}G) and gyro ({totalGyro:F2} rad/s).", "Hard Braking");
                 }
             }
 
@@ -1338,8 +1435,15 @@ namespace AccidentDetectionApi.Controllers
                 return (true, $"Speed Bump: Vertical suspension shock (az={a_user_z:F2}G) without horizontal collision deceleration.", "Speed Bump");
             }
 
+            // 3D. REAL-WORLD MODE: DOOR SLAM / CURB BUMP WHILE PARKED (< 3 km/h and peak G < 3.5G)
+            if (request.IsRealWorldMode && (realWorldSpeedKmh ?? 0.0) < 3.0 && effectiveG < 3.5)
+            {
+                return (true, $"Door Slam / Curb Bump (Parked): Pre-impact speed {(realWorldSpeedKmh ?? 0.0):F1} km/h (< 3 km/h) with peak shock {effectiveG:F2}G (< 3.5G). Safely rejected as minor/AIS 0.", "Door Slam / Minor Bump");
+            }
+
             // Safe baseline (minor tap / non-collision driving dynamic)
-            return (false, $"Safe baseline: Dynamic force ({a_user_mag_G:F2}G) below collision threshold (2.5G).", "Minor Tap");
+            double thresholdLabel = request.IsRealWorldMode ? (isDrivingMode ? 3.0 : 3.5) : (isDrivingMode ? 1.5 : 2.5);
+            return (false, $"Safe baseline: Dynamic force ({a_user_mag_G:F2}G) below collision threshold ({thresholdLabel:F1}G).", "Minor Tap");
         }
 
         private bool IsValidCrash(double gForceMagnitude, double impactDurationMs)

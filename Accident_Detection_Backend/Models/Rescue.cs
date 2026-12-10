@@ -16,5 +16,9 @@ namespace Accident_Detection_Backend.Models
 
         [StringLength(255)]
         public string? Location { get; set; }
+
+        [Column("title")]
+        [StringLength(255)]
+        public string? Title { get; set; }
     }
 }

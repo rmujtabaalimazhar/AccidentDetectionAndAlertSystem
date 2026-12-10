@@ -14,6 +14,8 @@ obj/
 .DS_Store
 .AppleDouble
 .LSOverride
+.local/
+Library/
 
 ## Xcode
 build/

@@ -35,6 +35,15 @@ namespace Accident_Detection_Backend.Services
         {
             try
             {
+                // Verify severity: If severity is Normal or Low, do not send alerts to guardians or rescue
+                if (SeverityHelper.IsNormalOrLowSeverity(accident.Severity))
+                {
+                    _logger.LogInformation(
+                        "Skipping emergency alert notification for Alert #{AlertId} because accident severity '{Severity}' is Normal/Low.",
+                        alert.Alert_Id, accident.Severity);
+                    return 0;
+                }
+
                 // 1. Fetch the car and driver information
                 var car = await context.Cars
                     .Include(c => c.User)

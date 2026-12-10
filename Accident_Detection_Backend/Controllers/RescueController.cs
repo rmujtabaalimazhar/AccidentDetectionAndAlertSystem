@@ -24,6 +24,7 @@ namespace Accident_Detection_Backend.Controllers
         {
             public string Password { get; set; } = null!;
             public string? Location { get; set; }
+            public string? Title { get; set; }
         }
 
         [HttpPost("Register")]
@@ -37,7 +38,8 @@ namespace Accident_Detection_Backend.Controllers
                 var rescue = new Rescue
                 {
                     Password = request.Password,
-                    Location = string.IsNullOrWhiteSpace(request.Location) ? "0.0,0.0" : request.Location.Trim()
+                    Location = string.IsNullOrWhiteSpace(request.Location) ? "0.0,0.0" : request.Location.Trim(),
+                    Title = string.IsNullOrWhiteSpace(request.Title) ? null : request.Title.Trim()
                 };
 
                 _context.Rescues.Add(rescue);
@@ -47,6 +49,7 @@ namespace Accident_Detection_Backend.Controllers
                 {
                     message = "Rescue Team registered successfully.",
                     rid = rescue.Rid,
+                    title = rescue.Title,
                     location = rescue.Location,
                     role = "rescue"
                 });
@@ -83,6 +86,7 @@ namespace Accident_Detection_Backend.Controllers
                 {
                     message = "Rescue login successful.",
                     rid = rescue.Rid,
+                    title = rescue.Title,
                     location = rescue.Location,
                     role = "rescue"
                 });
