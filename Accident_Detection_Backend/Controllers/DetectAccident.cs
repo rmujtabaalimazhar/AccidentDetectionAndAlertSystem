@@ -266,7 +266,7 @@ namespace AccidentDetectionApi.Controllers
                 double a_user_y = request.AccelY;
                 double a_user_z = request.AccelZ;
                 double a_user_mag = Math.Sqrt(a_user_x * a_user_x + a_user_y * a_user_y + a_user_z * a_user_z);
-                double a_user_mag_G = a_user_mag > 5.0 ? (a_user_mag / 9.81) : a_user_mag;
+                double a_user_mag_G = a_user_mag >= 25.0 ? (a_user_mag / 9.81) : a_user_mag;
                 if (a_user_mag_G == 0 && gForce > 0) a_user_mag_G = gForce;
 
                 double totalGyro = Math.Sqrt(request.GyroX * request.GyroX + request.GyroY * request.GyroY + request.GyroZ * request.GyroZ);
@@ -431,11 +431,24 @@ namespace AccidentDetectionApi.Controllers
                     double intrusionContribution = deadEndForces.Values.DefaultIfEmpty(0).Sum();
                     double distributedCabinForce = nodeForces.ContainsKey(centralCabinNodeId)
                         ? nodeForces[centralCabinNodeId]
-                        : (nodeForces.Any() ? nodeForces.Values.Max() * 0.35 : realWorldForceNewtons * 0.25);
+                        : 0.0;
 
-                    double cabinForce = !isRollover && intrusionContribution > 0
+                    // Physical baseline structural transmission through unibody chassis rails:
+                    // Guarantees monotonic cabin force growth with impact energy and eliminates the
+                    // inverted-damage cliff when BFS enters the 8-way roof clique with a small residual.
+                    bool isPureSideImpact = !isRollover
+                        && !impactSide.Contains("Front", StringComparison.OrdinalIgnoreCase)
+                        && !impactSide.Contains("Rear", StringComparison.OrdinalIgnoreCase)
+                        && (impactSide.Contains("Left", StringComparison.OrdinalIgnoreCase)
+                            || impactSide.Contains("Right", StringComparison.OrdinalIgnoreCase));
+                    double baselineTransmissionRatio = isPureSideImpact ? 0.42 : 0.35;
+                    double baselineStructuralCabinForce = realWorldForceNewtons * baselineTransmissionRatio;
+
+                    double bfsCabinForce = !isRollover
                         ? Math.Max(distributedCabinForce, intrusionContribution)
                         : distributedCabinForce;
+
+                    double cabinForce = Math.Max(bfsCabinForce, baselineStructuralCabinForce);
 
                     // Apply 1.45x Roof Crush Cabin Force
                     if (isRollover)
@@ -1467,13 +1480,13 @@ namespace AccidentDetectionApi.Controllers
 
             if (request.Acceleration > 0)
             {
-                return request.Acceleration > 5.0 ? request.Acceleration / 9.81 : request.Acceleration;
+                return request.Acceleration >= 18.0 ? request.Acceleration / 9.81 : request.Acceleration;
             }
 
             double vectorMag = Math.Sqrt(request.AccelX * request.AccelX + request.AccelY * request.AccelY + request.AccelZ * request.AccelZ);
             if (vectorMag > 0)
             {
-                return vectorMag > 5.0 ? vectorMag / 9.81 : vectorMag;
+                return vectorMag >= 25.0 ? vectorMag / 9.81 : vectorMag;
             }
 
             return 0.0;
@@ -1585,61 +1598,69 @@ namespace AccidentDetectionApi.Controllers
             if (nodes.Any())
             {
                 Nodes? matched = null;
+                Func<Nodes, string> posOf = n => (n.Node_Position ?? "").ToLower();
+
                 if (side == "front")
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("front") &&
-                                                       ((n.Node_Position ?? "").ToLower().Contains("center") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("grille") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("bumper")))
-                              ?? nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("front"));
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("front") && (p.Contains("bumper") || p.Contains("grille")) && !p.Contains("left") && !p.Contains("right"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("front") && (p.Contains("center") || p.Contains("grille") || p.Contains("bumper")); })
+                              ?? nodes.FirstOrDefault(n => posOf(n).Contains("front"));
                 }
                 else if (side == "front-left")
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("front") && (n.Node_Position ?? "").ToLower().Contains("left"));
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("front") && p.Contains("left") && (p.Contains("headlight") || p.Contains("corner") || p.Contains("bumper")); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("front") && p.Contains("left"); });
                 }
                 else if (side == "front-right")
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("front") && (n.Node_Position ?? "").ToLower().Contains("right"));
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("front") && p.Contains("right") && (p.Contains("headlight") || p.Contains("corner") || p.Contains("bumper")); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("front") && p.Contains("right"); });
                 }
                 else if (side == "rear")
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("rear") &&
-                                                       ((n.Node_Position ?? "").ToLower().Contains("center") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("bumper") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("end") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("trunk")))
-                              ?? nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("rear"));
+                    // Prefer exterior Rear Bumper Center / Spare Tire / Tailgate Base over interior Roof Crossmember or Rear Windshield
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("bumper") && p.Contains("center"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("center") && !p.Contains("roof") && !p.Contains("header"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && (p.Contains("bumper") || p.Contains("tailgate") || p.Contains("trunk")) && !p.Contains("left") && !p.Contains("right") && !p.Contains("windshield"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && !p.Contains("roof") && !p.Contains("pillar"); })
+                              ?? nodes.FirstOrDefault(n => posOf(n).Contains("rear"));
                 }
                 else if (side == "rear-left")
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("rear") && (n.Node_Position ?? "").ToLower().Contains("left"));
+                    // Prefer exterior Rear-Left Bumper Corner / Taillight / Quarter Panel over upper C-Pillar Roof Rail
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("left") && (p.Contains("bumper") || p.Contains("corner") || p.Contains("taillight")); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("left") && p.Contains("quarter"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("left") && !p.Contains("roof") && !p.Contains("rail"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("left"); });
                 }
                 else if (side == "rear-right")
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("rear") && (n.Node_Position ?? "").ToLower().Contains("right"));
+                    // Prefer exterior Rear-Right Bumper Corner / Taillight / Quarter Panel over upper C-Pillar Roof Rail
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("right") && (p.Contains("bumper") || p.Contains("corner") || p.Contains("taillight")); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("right") && p.Contains("quarter"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("right") && !p.Contains("roof") && !p.Contains("rail"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("rear") && p.Contains("right"); });
                 }
                 else if (side == "left")
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("left") &&
-                                                       ((n.Node_Position ?? "").ToLower().Contains("door") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("pillar") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("side")))
-                              ?? nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("left"));
+                    // Prefer exterior Left Side Door / B-Pillar over Front Fender A-Pillar
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("left") && (p.Contains("b-pillar") || p.Contains("door")) && p.Contains("exterior"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("left") && (p.Contains("b-pillar") || p.Contains("door")) && !p.Contains("mirror") && !p.Contains("upper") && !p.Contains("roof"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("left") && (p.Contains("door") || p.Contains("pillar") || p.Contains("side")); })
+                              ?? nodes.FirstOrDefault(n => posOf(n).Contains("left"));
                 }
                 else if (side == "right")
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("right") &&
-                                                       ((n.Node_Position ?? "").ToLower().Contains("door") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("pillar") ||
-                                                        (n.Node_Position ?? "").ToLower().Contains("side")))
-                              ?? nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("right"));
+                    // Prefer exterior Right Side Door / B-Pillar over Front Fender A-Pillar
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("right") && (p.Contains("b-pillar") || p.Contains("door")) && p.Contains("exterior"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("right") && (p.Contains("b-pillar") || p.Contains("door")) && !p.Contains("mirror") && !p.Contains("upper") && !p.Contains("roof"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("right") && (p.Contains("door") || p.Contains("pillar") || p.Contains("side")); })
+                              ?? nodes.FirstOrDefault(n => posOf(n).Contains("right"));
                 }
                 else if (side == "rollover" || side.Contains("roof"))
                 {
-                    matched = nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("roof") ||
-                                                       (n.Node_Position ?? "").ToLower().Contains("pillar") ||
-                                                       (n.Node_Position ?? "").ToLower().Contains("top"))
-                              ?? nodes.FirstOrDefault(n => (n.Node_Position ?? "").ToLower().Contains("left") || (n.Node_Position ?? "").ToLower().Contains("right"));
+                    matched = nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("roof") || p.Contains("pillar") || p.Contains("top"); })
+                              ?? nodes.FirstOrDefault(n => { var p = posOf(n); return p.Contains("left") || p.Contains("right"); });
                 }
 
                 if (matched != null) return matched.Node_Id;
@@ -1725,7 +1746,9 @@ namespace AccidentDetectionApi.Controllers
                 if (visited.Contains(node)) continue;
                 visited.Add(node);
 
-                nodeForces[node] = incoming;
+                if (!nodeForces.ContainsKey(node)) nodeForces[node] = 0;
+                nodeForces[node] += incoming;
+
                 double absorb = absorption.TryGetValue(node, out var absVal) ? absVal : 0;
                 double remaining = Math.Max(0, (incoming - absorb) * _scaling.EnergyAttenuationFactor);
 
@@ -1741,15 +1764,26 @@ namespace AccidentDetectionApi.Controllers
                         ? (double)edge.Force_Weight.Value
                         : (1.0 / outbound.Count);
 
+                    double transferred = remaining * weight;
+
                     if (!isRollover && edge.Is_Cabin_Deadend)
                     {
                         if (!deadEndForces.ContainsKey(node)) deadEndForces[node] = 0;
-                        deadEndForces[node] += remaining * weight * 0.35;
+                        deadEndForces[node] += transferred * 0.35;
                     }
 
-                    if (edge.To_Node != node && !visited.Contains(edge.To_Node))
+                    if (edge.To_Node != node)
                     {
-                        queue.Enqueue((edge.To_Node, remaining * weight));
+                        if (!visited.Contains(edge.To_Node))
+                        {
+                            queue.Enqueue((edge.To_Node, transferred));
+                        }
+                        else
+                        {
+                            // Accumulate converging structural load into already-visited sink nodes (e.g., cabin roof panel)
+                            if (!nodeForces.ContainsKey(edge.To_Node)) nodeForces[edge.To_Node] = 0;
+                            nodeForces[edge.To_Node] += transferred;
+                        }
                     }
                 }
             }
